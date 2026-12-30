@@ -10,7 +10,9 @@ pub fn open(names: [str]) -> Vec<image.Image> needs { std.sys.Fs, std.tasks.Task
 }
 
 pub fn read(name: str) -> image.Image needs { std.sys.Fs } fails { Oops } {
-    let bytes = std.sys.Fs.read(name) catch { std.sys.IoError { .. } => fail Oops { why: "cannot read `$name`" } }
+    let bytes = std.sys.Fs.read(name) catch {
+        std.sys.IoError { .. } => fail Oops { why: if part_of_name(name).1.is_some() { "only sheet and stats take a region behind a name. For the others there is --at" } else { "cannot read `$name`" } }
+    }
     let p = image.decode(bytes, image.Caps { max_pixels: 200_000_000 }) catch {
         image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Oops { why: "`$name` is no picture that can be read here (PNG, JPEG, WebP, GIF, BMP, QOI, PPM)" },
     }
@@ -40,19 +42,40 @@ pub fn save(p: image.Image, name: str) needs { std.sys.Fs, std.tasks.Tasks } fai
     } catch { std.sys.IoError { .. } => fail Oops { why: "cannot write `$name`" } }
 }
 
-/// Names as short as they can be and still differ: without folders, or with the last one if the files are called the same.
-pub fn short(names: [str]) -> Vec<str> {
-    let last: Vec<str> = [tail(n, 1) for n in names]
-    for a in 0..last.len() {
-        for b in (a + 1)..last.len() {
-            if last[a] == last[b] && names[a] != names[b] { return [tail(n, 2) for n in names] }
+/// Where pictures go that were given no name. It is short, as whoever opens one has to write it again.
+const FOLDER: str = "/tmp/squint"
+/// So many stay there.
+const KEPT: u64 = 100
+
+/// `/tmp/squint/7.png`, if 6 was the last one. The file is there from then on, so that two at once never get the same.
+pub fn free_name() -> str needs { std.sys.Fs } fails { Oops } {
+    let last: u64 = 0
+    try {
+        std.sys.Fs.make_dir_all(FOLDER)?
+        for e in std.sys.Fs.list(FOLDER)? { if numbered(e.name) is .Some(n) { last = std.num.max<u64>(last, n) } }
+    } catch { std.sys.IoError { .. } => fail Oops { why: "cannot write into $FOLDER. Say where the picture should go: -o out.png" } }
+    for n in last + 1..last + 100 {
+        let name = "$FOLDER/$n.png"
+        let made = try { std.sys.Fs.close(std.sys.Fs.open(name, .ReadWriteCreateNew)?)? }
+        if made.is_ok() {
+            if n > KEPT { std.sys.Fs.remove("$FOLDER/${n - KEPT}.png") catch { std.sys.IoError { .. } => {} } }
+            return name
         }
     }
-    last
+    fail Oops { why: "cannot write into $FOLDER. Say where the picture should go: -o out.png" }
 }
 
-priv fn tail(name: str, parts: u64) -> str {
-    let all = name.split("/")
-    let from = all.len().saturating_sub(parts)
-    std.text.join(all.slice(from, all.len()), "/")
+priv fn numbered(name: str) -> Option<u64> {
+    if !name.ends_with(".png") { return .None }
+    let n = std.num.parse_u64(name[0..name.len() - 4]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n < 1_000_000_000 { .Some(n) } else { .None }
+}
+
+/// Whether there is a file of that name which is not from here. PNGs from here say so near their beginning.
+pub fn belongs_to_others(name: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(name) catch { std.sys.IoError { .. } => return false }
+    let head = bytes.view_of()[0..std.num.min<u64>(bytes.len(), 64)]
+    let mine = std.bytes.of_str(SIGNED)
+    for k in 0..head.len() { if k + mine.len() <= head.len() && head[k..k + mine.len()] == mine.view_of() { return false } }
+    true
 }

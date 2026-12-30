@@ -1,0 +1,55 @@
+/// Which pictures are the same but for noise. What jumps between a few states shows as few groups that come again.
+namespace squint
+
+/// `of` is the group of each picture, counted from 0 in the order in which they first appear. Two of one group differ in up to `within` pixels, two of different ones in at least `between`.
+pub struct States { of: Vec<u64>, n: u64, within: u64, between: u64 }
+
+/// So many pixels are nothing, whatever the size of the picture.
+const SPECKS: f64 = 16.0
+
+/// `apart` says for each two of `n` pictures, `a * n + b`, in how many pixels they differ. Those that differ in up to `most` are one group, and so is whoever is like one of them.
+/// Without `most` it is where the numbers leap: noise and real changes are usually far from each other.
+pub fn states(apart: Vec<u64>, n: u64, most: Option<u64>) -> States requires apart.len() == n * n {
+    let steps: Vec<(u64, u64, u64)> = []
+    for a in 0..n { for b in (a + 1)..n { steps.push((apart[a * n + b], a, b)) } }
+    steps.sort_by { x, y => std.Ord.cmp(x.0, y.0) }
+    // The differences that join all of them, from the smallest up.
+    let heights: Vec<u64> = []
+    let group: Vec<u64> = [k for k in 0..n]
+    for s in steps { if join_groups(mut group, s.1, s.2) { heights.push(s.0) } }
+    let limit = most ?? leap(heights)
+    group = [k for k in 0..n]
+    for s in steps { if s.0 <= limit { let _ = join_groups(mut group, s.1, s.2) } }
+    let names: Vec<u64> = []
+    let of: Vec<u64> = []
+    for g in group {
+        let k: u64 = 0
+        while k < names.len() && names[k] != g { k += 1 }
+        if k == names.len() { names.push(g) }
+        of.push(k)
+    }
+    let (within, between): (u64, u64) = (0, std.u64.MAX)
+    for s in steps { if of[s.1] == of[s.2] { within = std.num.max<u64>(within, s.0) } else { between = std.num.min<u64>(between, s.0) } }
+    States { of, n: names.len(), within, between }
+}
+
+priv fn join_groups(mut group: Vec<u64>, a: u64, b: u64) -> bool {
+    let (keep, gone) = (group[a], group[b])
+    if keep == gone { return false }
+    for k in 0..group.len() { if group[k] == gone { group[k] = keep } }
+    true
+}
+
+/// The largest number before the greatest leap. Without a leap to twice as much there are no groups: then all of it is noise if it is only specks, and else every picture is one of its own.
+priv fn leap(heights: Vec<u64>) -> u64 {
+    if heights.is_empty() || heights[heights.len() - 1].to_f64() < 2.0 * SPECKS { return std.u64.MAX }
+    let (best, limit): (f64, u64) = (2.0, 0)
+    for k in 1..heights.len() {
+        let by = (heights[k].to_f64() + SPECKS) / (heights[k - 1].to_f64() + SPECKS)
+        if by >= best {
+            best = by
+            limit = heights[k - 1]
+        }
+    }
+    limit
+}

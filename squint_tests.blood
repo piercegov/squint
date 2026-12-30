@@ -106,9 +106,85 @@ test "a picture of the difference shows a single pixel however much it is made s
     assert p.pixels[(41 * 100 + 73) * 4] > 200
 }
 
-test "names are as short as they can be and still differ" {
-    assert short(["out/a.png", "out/b.png"]) == ["a.png", "b.png"]
-    assert short(["old/yard.png", "new/yard.png"]) == ["old/yard.png", "new/yard.png"]
+test "names are what they do not share" {
+    assert short(["out/a.png", "out/b.png"]) == ["a", "b"]
+    assert short(["old/yard.png", "new/yard.png"]) == ["old", "new"]
+    assert short(["r1-is1.png", "r1-is2.png", "r1-is10.png"]) == ["is1", "is2", "is10"]
+    assert short(["night-1-should.png", "night-1-is.png"]) == ["should", "is"]
+    assert short(["a/b/c/yard.png"]) == ["yard.png"]
+    assert short(["yard.png", "yard.png"]) == ["yard.png", "yard.png"]
+    assert short(["shot.png", "shot-2.png"]) == ["shot", "shot-2"]
+    assert short(["shot-.png", "shot-2.png"]) == ["shot-.png", "shot-2.png"]
+    assert short(["/tmp/x/1/a.png", "/home/me/b.jpg"]) == ["a.png", "b.jpg"]
+    assert short(["/tmp/x/1/a.png", "/home/me/a.png"]) == ["1/a.png", "me/a.png"]
+}
+
+test "pairs are found however the shell sorts them" {
+    assert pairs(["x", "y"])? == [(0, 1)]
+    // bash and zsh, and then fish.
+    assert pairs(["1-should.png", "1-is.png", "2-should.png", "2-is.png"])? == [(0, 1), (2, 3)]
+    assert pairs(["1-should.png", "2-should.png", "1-is.png", "2-is.png"])? == [(0, 2), (1, 3)]
+    assert pairs(["1-a.png", "2-a.png", "3-a.png", "1-b.png", "2-b.png", "3-b.png"])? == [(0, 3), (1, 4), (2, 5)]
+    // Two folders, also if one has them in another order.
+    assert pairs(["old/yard.png", "old/street.png", "new/yard.png", "new/street.png"])? == [(0, 2), (1, 3)]
+    assert pairs(["old/a.png", "old/b.png", "new/b.png", "new/a.png"])? == [(1, 2), (0, 3)]
+    assert pairs(["old/a.png", "new/a.png", "old/b.png", "new/b.png"])? == [(0, 1), (2, 3)]
+    // Names that say nothing are taken as they come.
+    assert pairs(["p.png", "q.png", "r.png", "s.png"])? == [(0, 1), (2, 3)]
+    assert (try pairs(["a.png", "b.png", "c.png"])).is_err()
+    assert (try pairs(["a.png"])).is_err()
+    try {
+        let _ = pairs(["old/a.png", "old/b.png", "new/a.png"])?
+        assert false
+    } catch { Oops { why } => assert why.contains("old/b.png") }
+}
+
+test "options may have a value behind them or not" {
+    let bare = Ask.read(["diff", "a.png", "b.png", "-o"])?
+    assert bare.draws && bare.out.is_empty() && bare.names == ["a.png", "b.png"]
+    let named = Ask.read(["diff", "a.png", "b.png", "-o", "c.PNG", "--over=12"])?
+    assert named.out == "c.PNG" && !named.doubtful && (named.over ?? 0) == 12
+    let early = Ask.read(["sheet", "-o", "c.png", "a.png", "b.png"])?
+    assert early.out == "c.png" && early.doubtful && early.names == ["a.png", "b.png"]
+    let before = Ask.read(["diff", "-o", "--darker", "a.png", "b.png"])?
+    assert before.draws && before.out.is_empty() && before.side == .Darker
+    assert Ask.read(["px", "a.png", "--at", "3,4"])?.names == ["a.png", "3,4"]
+    assert (try Ask.read(["sheet", "a.png", "-o", "folder"])).is_err()
+    assert (try Ask.read(["diff", "a.png", "b.png", "--solid", "2"])).is_err()
+    assert (try Ask.read(["diff", "a.png", "b.png", "--over"])).is_err()
+    assert (try Ask.read(["diff", "a.png", "b.png", "--gain", "0"])).is_err()
+    let (file, r) = part_of_name("a@2x.png@1,2,3,4")
+    assert file == "a@2x.png" && r.is_some()
+    let (file, r) = part_of_name("a@2x.png")
+    assert file == "a@2x.png" && r.is_none()
+}
+
+/// The four numbers above the diagonal of three pictures, and so on, as `states` takes them.
+priv fn both_ways(n: u64, above: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(n * n, 0u64)
+    let k: u64 = 0
+    for a in 0..n {
+        for b in (a + 1)..n {
+            out[a * n + b] = above[k]
+            out[b * n + a] = above[k]
+            k += 1
+        }
+    }
+    out
+}
+
+test "groups end where the numbers leap, and nowhere if they do not" {
+    // A B A B: noise of up to 60 pixels, changes of 900.
+    let g = states(both_ways(4, [900, 60, 950, 910, 3, 920]), 4, .None)
+    assert g.of == [0, 1, 0, 1] && g.n == 2 && g.within == 60 && g.between == 900
+    // Only specks: one group. All as far from each other: every one its own.
+    assert states(both_ways(3, [2, 20, 9]), 3, .None).n == 1
+    assert states(both_ways(3, [0, 0, 0]), 3, .None).n == 1
+    assert states(both_ways(3, [5000, 5200, 5100]), 3, .None).of == [0, 1, 2]
+    assert states(both_ways(2, [5000]), 2, .None).n == 2
+    // A limit of one's own decides alone.
+    assert states(both_ways(3, [5000, 5200, 5100]), 3, .Some(5000)).of == [0, 0, 1]
+    assert states(both_ways(3, [2, 20, 9]), 3, .Some(0)).n == 3
 }
 
 test "a sheet and a diff go through files, and --allow decides how it ends" {
@@ -119,12 +195,101 @@ test "a sheet and a diff go through files, and --allow decides how it ends" {
         assert run(["diff", "a/1.png", "b/1.png", "--allow", "1"])? == 1
         assert run(["diff", "a/1.png", "b/1.png", "--allow", "2"])? == 0
         assert run(["diff", "a/1.png", "b/1.png", "--at", "20,20,9,9", "--allow", "0"])? == 0
+        // It got brighter, and the patch is 8 by 6.
+        assert run(["diff", "a/1.png", "b/1.png", "--darker", "--allow", "0"])? == 0
+        assert run(["diff", "a/1.png", "b/1.png", "--brighter", "--allow", "0"])? == 1
+        assert run(["diff", "a/1.png", "b/1.png", "--solid", "5", "--allow", "0"])? == 1
+        assert run(["diff", "a/1.png", "b/1.png", "--solid", "13", "--allow", "0"])? == 0
+        // One bad pair is enough.
+        save(gray(64, 48) { _, _ => 100 }, "a/2.png")?
+        save(gray(64, 48) { _, _ => 100 }, "b/2.png")?
+        assert run(["diff", "a/1.png", "a/2.png", "b/1.png", "b/2.png", "--allow", "1"])? == 1
+        assert run(["diff", "a/1.png", "a/2.png", "b/1.png", "b/2.png", "--allow", "2", "-o", "c/e.png"])? == 0
         assert run(["sheet", "a/1.png", "b/1.png", "--at", "0,0,8,6", "--zoom", "3", "-o", "s.png"])? == 0
         let s = open(["s.png"])?
         assert s[0].w == 6 + (24 + 6) * 2
         assert s[0].pixels[(LINE.to_u64() * s[0].w.to_u64() + 36) * 4] == 200
+        assert run(["sheet", "b/1.png@0,0,8,6", "a/1.png@9,9,4,4", "--gain", "1.2", "--names", "x,y", "-o", "s.png"])? == 0
+        let s = open(["s.png"])?
+        assert s[0].w == 6 + 64 + 6 + 32 + 6
+        assert s[0].pixels[(LINE.to_u64() * s[0].w.to_u64() + 6) * 4] == 240
+        assert s[0].pixels[(LINE.to_u64() * s[0].w.to_u64() + 76) * 4] == 120
         assert (try run(["diff", "a/1.png"])).is_err()
-        assert (try run(["sheet", "a/1.png"])).is_err()
+        assert (try run(["diff", "a/1.png@0,0,8,6", "b/1.png"])).is_err()
+        assert (try run(["sheet", "a/1.png", "b/1.png", "--names", "x,y,z"])).is_err()
+        assert (try run(["a/1.png", "b/1.png"])).is_err()
+    }
+}
+
+test "a picture without a name gets the next number, and only the last hundred stay" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        save(gray(20, 20) { _, _ => 100 }, "1.png")?
+        assert run(["sheet", "1.png"])? == 0
+        assert run(["sheet", "1.png", "-o"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "/tmp/squint/1.png\n/tmp/squint/2.png\n"
+        save(gray(20, 20) { _, _ => 100 }, "/tmp/squint/101.png")?
+        assert run(["sheet", "1.png"])? == 0
+        assert std.sys.Fs.exists("/tmp/squint/102.png")?
+        assert !std.sys.Fs.exists("/tmp/squint/2.png")?
+        assert std.sys.Fs.exists("/tmp/squint/101.png")?
+    }
+}
+
+test "a picture of someone else is not written over when it may have been meant to be read" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let p = gray(20, 20) { _, _ => 100 }
+        std.sys.Fs.write("shot.png", image.png_encode(p) catch { _ => [] })?
+        save(p, "b.png")?
+        let before = std.sys.Fs.read("shot.png")?
+        assert (try run(["sheet", "-o", "shot.png", "b.png"])).is_err()
+        assert std.sys.Fs.read("shot.png")? == before
+        // At the end it can only be the file to write, and one of our own may always go.
+        assert run(["sheet", "b.png", "-o", "shot.png"])? == 0
+        assert run(["sheet", "-o", "shot.png", "b.png"])? == 0
+    }
+}
+
+test "answers say nothing that was in the question" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        save(gray(100, 100) { _, _ => 100 }, "out/yard-old.png")?
+        save(gray(100, 100) { x, y => if x < 10 && y < 10 { 140 } else { 100 } }, "out/yard-new.png")?
+        assert run(["diff", "out/yard-old.png", "out/yard-new.png"])? == 0
+        assert run(["diff", "out/yard-old.png", "out/yard-old.png"])? == 0
+        assert run(["px", "out/yard-old.png", "out/yard-new.png", "3,3"])? == 0
+        assert run(["group", "out/yard-old.png", "out/yard-new.png", "out/yard-old.png"])? == 0
+        assert run(["diff", "out/yard-old.png", "out/yard-new.png", "--solid", "5"])? == 0
+        assert run(["diff", "out/yard-old.png", "out/yard-new.png", "--darker"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == """
+1.00% changed, 1.00% over 8, 1.00% over 24, most 40, mean 0.40
+brightness 100.0 -> 100.4
+1 place:
+0,0,10,10 100 px by 40
+the same
+old 100 100 100
+new 140 140 140
+A B A
+A: old old; 1.00% from B, mostly at 0,0,10,10
+B: new; 1.00% from A, mostly at 0,0,10,10
+in a group at most 0 over 8, between groups at least 1.00%
+0.64% changed by over 8, most 40
+brightness 100.0 -> 100.4
+1 place:
+0,0,8,8 64 px by 40
+nothing darker
+
+""".trim_start()
+    }
+}
+
+test "noise that is the same everywhere has no place, and can be drawn all the same" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        for name in ["1-old.png", "2-old.png"] { save(gray(160, 96) { _, _ => 100 }, name)? }
+        for name in ["1-new.png", "2-new.png"] { save(gray(160, 96) { x, y => if (x + y) % 4 == 0 { 120 } else { 100 } }, name)? }
+        assert run(["diff", "1-old.png", "1-new.png", "2-old.png", "2-new.png", "-o"])? == 0
+        assert run(["diff", "1-old.png", "1-new.png", "-o"])? == 0
+        assert run(["group", "1-old.png", "1-new.png", "-o"])? == 0
+        assert run(["flicker", "1-old.png", "1-new.png", "2-old.png", "-o"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("spread evenly")
     }
 }
 
@@ -133,7 +298,7 @@ test "numbers are said also when the picture cannot be written" {
         save(gray(64, 48) { _, _ => 100 }, "1.png")?
         save(gray(64, 48) { x, _ => if x < 8 { 200 } else { 100 } }, "2.png")?
         assert (try run(["diff", "1.png", "2.png", "-o", "1.png/no.png"])).is_err()
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("over 8: 384")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("12.5% over 8")
     }
 }
 

@@ -1,63 +1,54 @@
 ---
 name: squint
-description: Compares, measures and enlarges screenshots and rendered frames with the `squint` command. Use it for graphics debugging in games and renderers, whenever you would otherwise write Python with Pillow, numpy, scipy or OpenCV, or call ImageMagick, to look at pictures. Covers before/after diffs of a rendering change, side-by-side and contact sheets, crops and zooms, flicker, shimmer and z-fighting across frames, fireflies, shadow acne and pinholes, brightness, contrast and clipping, single pixel colors, and golden-image checks in tests.
+description: Compares, groups, measures and enlarges screenshots and rendered frames with the `squint` command. Use it instead of Python (Pillow, numpy, scipy, OpenCV) or ImageMagick to look at pictures from a game or renderer - before/after diffs, contact sheets, crops, zooms, flicker, frames that jump between states, fireflies, shadow acne, brightness, pixel colors, golden-image tests.
 ---
 
 # squint
 
-One command answers in a few lines of text. Add `-o FILE.png` to get one picture that shows the same thing.
-
-| Question | Command |
-|---|---|
-| What did my change do to the picture? | `squint diff old.png new.png -o d.png` |
-| Does anything flicker? | `squint flicker shots/*.png -o f.png` |
-| Are there fireflies, acne or pinholes? | `squint spots new.png -o s.png` |
-| Is it too dark, washed out or clipped? | `squint stats old.png new.png` |
-| How do these look next to each other? | `squint sheet a.png b.png c.png -o s.png` |
-| How does this part look up close? | `squint sheet old.png new.png --at 600,300,200,120 --zoom 4 -o s.png` |
-| What color is this pixel? | `squint px old.png new.png 640,360` |
-
-`squint help` lists every option. It reads PNG, JPEG, WebP, GIF, BMP, QOI and PPM.
-
-## How to work with it
-
-1. Run it without `-o` first. The numbers often settle the question, and then there is no picture to open.
-2. Each place it finds is printed as `--at X,Y,W,H`. Paste that into the next command to look closer.
-3. Add `-o` when the numbers leave a question, then open that picture. `diff`, `flicker` and `spots` already enlarge the worst places, so don't crop them by hand.
-
-```
-$ squint diff now.png soft.png
-now.png -> soft.png, 1500x1100
-changed 1162653 px (70.5%), over 8: 150089 (9.1%), over 24: 24888, most 99, mean 3.147
-brightness 41.45 -> 42.00, red 54.7 -> 55.8, green 34.5 -> 34.9, blue 42.3 -> 42.4
-where (over 8, worst first, 5 of 143 places):
-  1  --at 944,512,240,304  20727 px, 13.8% of them, by 27 on average
+```sh
+squint diff shot-{old,new}.png        # what changed, how much, where
+squint diff old/*.png new/*.png       # many pairs, also *-old.png *-new.png: a line for each, and where in the worst
+squint flicker shots/*.png            # shimmer, z-fighting: 3 or more frames in order, camera still
+squint group shots/*.png              # which are the same but for noise: A B B A. Jumps, settling
+squint spots new.png                  # fireflies, acne, pinholes
+squint stats shot-*.png               # brightness, contrast, color, black, blown out
+squint px shot-{old,new}.png 640,360  # red green blue
+squint sheet shot-{old,new}.png --at 600,300,200,120   # side by side, or a part up close
 ```
 
-All values are 0 to 255. "Over 8" counts the pixels in which some channel differs by more than 8. Change that limit with `--over N`.
+Ask without a picture first, the text often settles it. For one put `-o` at the end: the last line of the answer is its path, such as `/tmp/squint/7.png`. `sheet` always draws. Name a file, `-o out/a.png`, only if it has to stay.
 
-`--at` takes pixels, or fractions of the picture if any of the numbers has a decimal point: `--at 0.5,0,0.5,0.5` is the top right quarter. `sheet` and `stats` take it more than once; in a sheet each region becomes a row and each picture a column.
+```
+$ squint diff night-{1,2}-{should,is}.png --over 20
+should -> is                       how it paired them
+1: 77.1% changed, 0.11% over 20, 80 px over 60, most 145, mean 1.62, brightness 39.9 -> 39.8
+2: the same
+in 1:
+101 places, worst:
+820,653,28,96 483 px by 36         X,Y,W,H, pixels over 20, by how much on average (of 255)
+```
 
-Colors in difference pictures mean the same everywhere: black 0, blue 8, red 24, yellow 64, white 255.
+## Save yourself the trouble
+
+- `sheet` enlarges to fit by itself, up to 8 times. `diff`, `flicker` and `group` enlarge the worst places. So no `--zoom` and no cropping first.
+- No loops: every command takes many pictures. No sheet of sheets: name them row by row, with `--cols 4`.
+- Write names with `{a,b}` and `*`. Labels are what the names don't share.
+- Answers are short: no `head`, `tail` or `sed`.
+- Places count from the corner of the whole picture, also after `--at`. Paste them behind the next `--at`.
+
+## Options
+
+- `--at X,Y,W,H`: only this region, or with a decimal point parts of the picture: `0.5,0,0.5,0.5` is the top right quarter. `sheet` and `stats` take several, or one for each picture: `a.png@10,20,200,200`.
+- `--over N`: what counts as a change, 8 if not given.
+- `diff`: `--darker` or `--brighter`: only where brightness fell or rose. `--solid 3` (or 5, 7): only where all of 3x3 pixels are over the limit, so no edges or grain. `--allow P`: exit 1 if more than P% are over it, for tests.
+- `group` says for each group which one is most like it and where they differ. `--allow P`: up to P% over the limit is the same.
+- `--gain 2`: every picture drawn twice as bright. In a dark scene use it the first time. `sheet --names now,new`: headings.
 
 ## Before you draw a conclusion
 
-- **diff**: renderers are rarely exact from run to run. Diff two shots of the same build first, and only trust changes well above that.
-- **flicker**: needs three or more frames in the order they were taken, with the camera still. It counts what jumps away and comes back, not fades. Things that move through the picture also count, such as swaying leaves, so compare with the same shots from the old build.
-- **spots**: also finds what belongs there, such as small flowers and stars. Compare the count with the old picture's.
-- Pictures have to be the same size for `diff` and `flicker`. Take the shots again at one size, because scaling adds differences of its own.
-- 16-bit pictures are read as 8-bit, and alpha is ignored. For HDR or depth values, read the buffer itself.
+- Renderers are rarely exact: `diff` two shots of one build first.
+- `flicker` also counts swaying leaves, `spots` also flowers and stars. Compare with the old build.
+- All but `sheet`, `stats` and `px` need one size. Take pictures again rather than scale them.
+- HDR and depth are read as 8 bits, alpha not at all.
 
-## Video and tests
-
-Take frames out of a video first:
-
-```sh
-ffmpeg -v error -i clip.mp4 -ss 2 -frames:v 24 frames/%03d.png && squint flicker frames/*.png
-```
-
-In a test, `squint diff golden.png now.png --allow 0.1` exits with 1 if more than 0.1% of the pixels are over the limit. Exit 0 means fine, and 2 means the command itself was wrong; the message says how to fix it.
-
-## When Python is still right
-
-Use it for anything `squint` has no command for, such as fitting curves, reading raw buffers, or editing textures. If you keep writing the same script to look at pictures, tell the user: it may belong in `squint`, whose source is in `~/Documents/dev/squint`.
+If you write the same Python for pictures twice, tell the user: it may belong in `squint` (`~/Documents/dev/squint`).

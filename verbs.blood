@@ -1,25 +1,29 @@
 /// The verbs. Each one says what it found in a few lines, with places the way `--at` takes them, and draws a picture if asked to.
+///
+/// Whoever asks is mostly an agent that pays for each word it reads and for each pixel it looks at. So nothing is said that was in the question: no names if there are only two, no
+/// region, no path. Files get the shortest names that tell them apart.
 namespace squint
 
 const HELP: str = """
-squint: looks at pictures from a game and says what is wrong with them, how much and where
+squint diff OLD NEW [OLD NEW ..]     what changed, how much, where. Or all old, then all new: *-old.png *-new.png
+squint flicker 1.png 2.png 3.png ..  what goes to and fro in frames in a row
+squint group PIC..                   which are the same but for noise
+squint spots PIC..                   small spots unlike all around them
+squint stats PIC..                   brightness, contrast, color, black, blown out
+squint px PIC.. X,Y..                red green blue
+squint sheet PIC..                   side by side, enlarged to fit
 
-  squint diff OLD NEW [-o out.png]        what changed: how many pixels, by how much, where. The picture shows both next to the difference, worst places enlarged
-  squint flicker 1.png 2.png 3.png ..     what goes to and fro over pictures taken in a row: shimmer, z-fighting, shadows that jump
-  squint spots PIC.. [-o out.png]         small spots brighter or darker than all around them: fireflies, acne, holes between triangles
-  squint stats PIC..                      brightness, contrast, color, how much is black or blown out, one line each
-  squint px PIC.. X,Y..                   the colors of single pixels
-  squint sheet PIC.. -o out.png           pictures next to each other, each with its name. With --at: one row for each region, one column for each picture
+-o [FILE]     draw it, without FILE to /tmp/squint/N.png
+--at X,Y,W,H  only this region, in pixels or, with a point, parts of the picture. sheet, stats: several, or PIC@X,Y,W,H
+--over N      what counts as a change, of 255: 8, for spots 48
+--darker, --brighter   diff: only where brightness fell, or rose
+--solid N     diff: only pixels with all of N x N around them over the limit. N is odd
+--allow P     diff: exit 1 if more than P% are over the limit. group: up to P% is the same
+--gain X      draw pictures X times as bright
+--names A,B   sheet: headings, for each picture or each column
+--cols N, --zoom N, --width N     sheet: in a row, times as large, pixels in all (1200)
 
-  -o FILE        write a picture (.png or .jpg)
-  --at X,Y,W,H   only this region, in pixels or, with a point, in parts of the picture: 0.5,0.5,0.25,0.25. More than once for sheet and stats
-  --over N       what counts as changed or standing out, of 255. 8, for spots 48
-  --zoom N       sheet: each pixel N times as large
-  --cols N       sheet: pictures in a row
-  --width N      how wide a picture to write, 1800
-  --allow P      diff: exit with 1 if more than P percent of the pixels are over the limit
-
-Places are printed as X,Y,W,H, ready for --at. Exit: 0 done, 1 more than --allow, 2 something is wrong with the question.
+Exit: 0 done, 1 more than --allow, 2 a mistake in the question
 """
 
 /// Answers, and writes all of it at once when the picture is there: whoever only reads the first line, as with `| head -1`, would else end the program before that.
@@ -31,19 +35,24 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     done?
 }
 
+const VERBS: str = "diff, flicker, group, spots, stats, px and sheet"
+
 priv fn answer(args: Vec<str>, mut said: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
     if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-        say(mut said, HELP)
+        say(mut said, HELP.trim())
         return 0
     }
     let a = Ask.read(args)?
+    if a.doubtful && belongs_to_others(a.out) { fail Oops { why: "`${a.out}` is there already and not from squint. If it is a picture to look at, put -o at the end" } }
     if a.verb == "diff" { return diff(a, mut said)? }
     if a.verb == "flicker" { flicker(a, mut said)? }
+    else if a.verb == "group" { group(a, mut said)? }
     else if a.verb == "spots" { find_spots(a, mut said)? }
     else if a.verb == "stats" { stats(a, mut said)? }
     else if a.verb == "px" { px(a, mut said)? }
     else if a.verb == "sheet" { side_by_side(a, mut said)? }
-    else { fail Oops { why: "there is no `${a.verb}`. There are diff, flicker, spots, stats, px and sheet; `squint help` says what each does" } }
+    else if is_picture(a.verb) { fail Oops { why: "say first what to do with the pictures: $VERBS" } }
+    else { fail Oops { why: "there is no `${a.verb}`. There are $VERBS" } }
     0
 }
 
@@ -54,57 +63,57 @@ priv fn say(mut said: str, text: str) {
 
 priv fn round(x: f64, places: u64) -> str { std.text.fmt_f64_fixed(x, places) }
 
-/// A share in percent that never says 0 when there is something.
-priv fn percent(n: u64, all: u64) -> str {
+/// A share in percent, or the number of pixels where a percentage would hide that there are any.
+priv fn share(n: u64, all: u64) -> str {
     if n == 0 { return "0" }
     let p = n.to_f64() * 100.0 / all.to_f64()
-    if p < 0.001 { "<0.001%" } else if p < 1.0 { "${round(p, 3)}%" } else { "${round(p, 1)}%" }
+    if p < 0.01 { "$n px" } else { "${round(p, if p < 0.1 { 3 } else if p < 10.0 { 2 } else { 1 })}%" }
 }
 
 /// Pictures of one size, cut to the region if there is one, and where that begins.
-priv struct Same { pictures: Vec<image.Image>, names: Vec<str>, x: u32, y: u32, what: str }
+priv struct Same { pictures: Vec<image.Image>, names: Vec<str>, x: u32, y: u32 }
 
-priv fn same(a: Ask) -> Same needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
+priv fn same(a: Ask, files: [str]) -> Same needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
     if a.at.len() > 1 { fail Oops { why: "`${a.verb}` takes one --at" } }
-    let pictures = open(a.names)?
-    let names = short(a.names)
+    let pictures = open(files)?
+    let names = short(files)
     let (w, h) = (pictures[0].w, pictures[0].h)
     for k in 1..pictures.len() {
         if pictures[k].w != w || pictures[k].h != h { fail Oops { why: "`${names[0]}` is ${w}x$h but `${names[k]}` is ${pictures[k].w}x${pictures[k].h}. Take both at one size: scaling would add differences of its own" } }
     }
-    if a.at.is_empty() { return Same { pictures, names, x: 0, y: 0, what: "${w}x$h" } }
+    if a.at.is_empty() { return Same { pictures, names, x: 0, y: 0 } }
     let r = a.at[0].of(w, h)?
-    Same { pictures: [cut(p, r) for p in pictures], names, x: r.x, y: r.y, what: "${r.text()} of ${w}x$h" }
+    Same { pictures: [cut(p, r) for p in pictures], names, x: r.x, y: r.y }
 }
 
-const SHOWN: u64 = 5
-/// So many places get a row of their own in the picture.
-const CLOSE: u64 = 3
+/// So many places are said, and so many get a row of their own in the picture.
+const SHOWN: u64 = 3
 
 priv fn say_places(mut said: str, found: Found, limit: u8, x: u32, y: u32) {
-    if found.places.is_empty() { return }
-    let all = found.over(limit.to_u32())
-    let more = if found.places.len() > SHOWN { ", $SHOWN of ${found.places.len()} places" } else { "" }
-    say(mut said, "where (over $limit, worst first$more):")
-    for k in 0..std.num.min<u64>(SHOWN, found.places.len()) {
+    let n = found.places.len()
+    if n == 0 {
+        if found.over(limit.to_u32()) > 0 { say(mut said, "spread evenly, no place is worse") }
+        return
+    }
+    say(mut said, if n == 1 { "1 place:" } else if n > SHOWN { "$n places, worst:" } else { "$n places:" })
+    for k in 0..std.num.min<u64>(SHOWN, n) {
         let p = found.places[k]
-        let r = Rect { x: p.at.x + x, y: p.at.y + y, w: p.at.w, h: p.at.h }
-        say(mut said, "  ${k + 1}  --at ${r.text()}  ${p.n} px, ${percent(p.n, all)} of them, by ${p.sum / p.n} on average")
+        say(mut said, "${Rect { x: p.at.x + x, y: p.at.y + y, w: p.at.w, h: p.at.h }.text()} ${p.n} px by ${p.sum / p.n}")
     }
 }
 
-/// The places to enlarge: the worst ones, but none that is to be seen already where another one is enlarged.
-priv fn apart_from_each_other(places: Vec<Place>, w: u32, h: u32, wide: u32, high: u32) -> Vec<u64> {
+/// The places to enlarge: the worst ones, but none that is to be seen as large already, in the whole picture or where another one is enlarged.
+priv fn apart_from_each_other(places: Vec<Place>, w: u32, h: u32, wide: u32, high: u32, whole: u32) -> Vec<u64> {
     let out: Vec<u64> = []
-    let shown: Vec<Rect> = []
+    let shown: Vec<(Rect, u32)> = []
     for k in 0..std.num.min<u64>(SHOWN, places.len()) {
         let p = places[k]
         let (r, zoom) = closeup(p, w, h, wide, high)
-        let seen = false
-        for s in shown { if p.hot_x >= s.x && p.hot_x < s.x + s.w && p.hot_y >= s.y && p.hot_y < s.y + s.h { seen = true } }
-        if (seen && zoom == 1) || out.len() == CLOSE { continue }
+        let seen = zoom <= whole
+        for s in shown { if zoom <= s.1 && p.hot_x >= s.0.x && p.hot_x < s.0.x + s.0.w && p.hot_y >= s.0.y && p.hot_y < s.0.y + s.0.h { seen = true } }
+        if seen { continue }
         out.push(k)
-        shown.push(r)
+        shown.push((r, zoom))
     }
     out
 }
@@ -121,46 +130,139 @@ priv fn overview(mut p: image.Image, found: Found, w: u32, h: u32) {
     }
 }
 
-priv fn diff(a: Ask, mut said: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
-    if a.names.len() != 2 { fail Oops { why: "diff takes two pictures, the old one and the new one" } }
-    let s = same(a)?
-    let limit = a.over ?? 8
-    let f = differences(s.pictures[0], s.pictures[1])
-    let found = f.look(limit)
-    let all = found.total()
-    let l = limit.to_u32()
-    say(mut said, "${s.names[0]} -> ${s.names[1]}, ${s.what}")
-    if found.over(0) == 0 {
-        say(mut said, "the same, every pixel")
-        return 0
+/// What the colors of a difference mean, if there is room for it.
+priv fn legend(wide: u32) -> str { if wide >= 23 * LETTER { "blue 8 red 24 yellow 64" } else { "difference" } }
+
+/// Two pictures and what is different.
+priv struct Compared { s: Same, f: Field, found: Found }
+
+priv fn compare(a: Ask, old: str, new: str) -> Compared needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
+    let s = same(a, [old.clone(), new.clone()])?
+    let f = match a.side {
+        .Both => differences(s.pictures[0], s.pictures[1])
+        .Darker => above(brightness(s.pictures[0]), brightness(s.pictures[1]))
+        .Brighter => above(brightness(s.pictures[1]), brightness(s.pictures[0]))
     }
-    say(mut said, "changed ${found.over(0)} px (${percent(found.over(0), all)}), over $limit: ${found.over(l)} (${percent(found.over(l), all)}), over ${l * 3}: ${found.over(l * 3)}, most ${found.most()}, mean ${round(found.mean(), 3)}")
-    let old = Tone.of(s.pictures[0])
-    let new = Tone.of(s.pictures[1])
-    say(mut said, "brightness ${round(old.mean, 2)} -> ${round(new.mean, 2)}, red ${round(old.red, 1)} -> ${round(new.red, 1)}, green ${round(old.green, 1)} -> ${round(new.green, 1)}, blue ${round(old.blue, 1)} -> ${round(new.blue, 1)}")
-    say_places(mut said, found, limit, s.x, s.y)
-    if !a.out.is_empty() {
-        let wide = (a.width - 4 * GAP) / 3
-        let (w, h) = (f.w, f.h)
-        let (ow, oh) = fit(w, h, wide, wide)
-        let shots: Vec<Shot> = []
-        let labels = [s.names[0].clone(), s.names[1].clone(), "difference: blue 8 red 24 yellow 64"]
-        for of in 0..3u64 { shots.push(Shot { of, r: Rect { x: 0, y: 0, w, h }, w: ow, h: oh, label: labels[of].clone() }) }
-        for k in apart_from_each_other(found.places, w, h, wide, wide * 9 / 16) {
-            let (r, zoom) = closeup(found.places[k], w, h, wide, wide * 9 / 16)
-            let place = Rect { x: r.x + s.x, y: r.y + s.y, w: r.w, h: r.h }
-            for of in 0..3u64 { shots.push(Shot { of, r, w: r.w * zoom, h: r.h * zoom, label: if of == 2 { "difference" } else { "${k + 1}: ${place.text()} x$zoom" } }) }
-        }
-        let cells = draw(shots, s.pictures, f)?
-        for k in 0..3u64 { overview(mut cells[k].picture, found, w, h) }
-        deliver(mut said, sheet(cells, 3)?, a.out)?
-    }
-    if a.allow is .Some(most) && found.over(l).to_f64() * 100.0 > most * all.to_f64() { 1 } else { 0 }
+    if a.solid > 1 { f = f.thinned(a.solid) }
+    let found = f.look(a.over ?? 8)
+    Compared { s, f, found }
 }
 
-priv fn deliver(mut said: str, p: image.Image, name: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
+/// `77% changed, 1.45% over 8, 0.079% over 24, most 145, mean 1.62`. With `--solid` only what is over the limit, as that filter leaves less of everything else as well.
+priv fn how_much(found: Found, a: Ask) -> str {
+    let limit = a.over ?? 8
+    let (l, all) = (limit.to_u32(), found.total())
+    let what = match a.side {
+        .Both => "changed"
+        .Darker => "darker"
+        .Brighter => "brighter"
+    }
+    if found.over(0) == 0 { return if a.side == .Both && a.solid == 1 { "the same" } else { "nothing $what" } }
+    if a.solid > 1 { return "${if found.over(l) == 0 { "nothing" } else { share(found.over(l), all) }} $what by over $limit, most ${found.most()}" }
+    let more = if found.over(l * 3) > 0 { ", ${share(found.over(l * 3), all)} over ${l * 3}" } else { "" }
+    "${share(found.over(0), all)} $what, ${share(found.over(l), all)} over $limit$more, most ${found.most()}, mean ${round(found.mean(), 2)}"
+}
+
+/// `brightness 39.9 -> 41.2`, and the channels only if they did not all move alike.
+priv fn tones(s: Same) -> str needs { std.tasks.Tasks } {
+    let (old, new) = (Tone.of(s.pictures[0]), Tone.of(s.pictures[1]))
+    let (from, to) = (round(old.mean, 1), round(new.mean, 1))
+    let said = if from == to { "brightness $from" } else { "brightness $from -> $to" }
+    let by = [new.red - old.red, new.green - old.green, new.blue - old.blue]
+    let (low, high) = (std.num.min<f64>(by[0], std.num.min<f64>(by[1], by[2])), std.num.max<f64>(by[0], std.num.max<f64>(by[1], by[2])))
+    if high - low >= 1.0 { said.push(", red ${signed(by[0])} green ${signed(by[1])} blue ${signed(by[2])}") }
+    said
+}
+
+priv fn signed(x: f64) -> str { if x > 0.0 { "+${round(x, 1)}" } else { round(x, 1) } }
+
+priv fn diff(a: Ask, mut said: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
+    let limit = a.over ?? 8
+    let l = limit.to_u32()
+    let two = pairs(a.names)?
+    let too_much = false
+    if two.len() == 1 {
+        let c = compare(a, a.names[two[0].0], a.names[two[0].1])?
+        say(mut said, how_much(c.found, a))
+        if a.allow is .Some(most) { too_much = c.found.over(l).to_f64() * 100.0 > most * c.found.total().to_f64() }
+        if c.found.over(0) == 0 { return 0 }
+        say(mut said, tones(c.s))
+        say_places(mut said, c.found, limit, c.s.x, c.s.y)
+        if a.draws { deliver(mut said, a, draw_diff(a, c)?)? }
+        return if too_much { 1 } else { 0 }
+    }
+    let words = sides(a.names, two)
+    // What the pairs are called, if old and new always differ in the same words. Else both names are needed.
+    let called = if words.is_some() { short([a.names[p.1].clone() for p in two]) } else { let all = short(a.names); ["${all[p.0]} -> ${all[p.1]}" for p in two] }
+    if words is .Some(w) { say(mut said, "${w.0} -> ${w.1}") }
+    let order: Vec<(f64, u64)> = []
+    for k in 0..two.len() {
+        let c = compare(a, a.names[two[k].0], a.names[two[k].1])?
+        let part = c.found.over(l).to_f64() / c.found.total().to_f64()
+        say(mut said, "${called[k]}: ${how_much(c.found, a)}${if c.found.over(0) == 0 { "" } else { ", ${tones(c.s)}" }}")
+        if a.allow is .Some(most) { if part * 100.0 > most { too_much = true } }
+        if part > 0.0 { order.push((part, k)) }
+    }
+    order.sort_by { x, y => std.Ord.cmp(y.0, x.0) }
+    if !order.is_empty() {
+        let k = order[0].1
+        let c = compare(a, a.names[two[k].0], a.names[two[k].1])?
+        say(mut said, "in ${called[k]}:")
+        say_places(mut said, c.found, limit, c.s.x, c.s.y)
+    }
+    if a.draws {
+        if order.is_empty() { say(mut said, "no picture, as there is nothing to show") }
+        else { deliver(mut said, a, draw_pairs(a, two, called, words ?? ("", ""), [one.1 for one in order.slice(0, std.num.min<u64>(ROWS, order.len()))])?)? }
+    }
+    if too_much { 1 } else { 0 }
+}
+
+/// The two pictures and the difference, and below that the worst places.
+priv fn draw_diff(a: Ask, c: Compared) -> image.Image needs { std.tasks.Tasks } fails { Oops } {
+    let wide = (a.width - 4 * GAP) / 3
+    let (w, h) = (c.f.w, c.f.h)
+    let (ow, oh) = fit(w, h, wide, wide)
+    let shots: Vec<Shot> = []
+    let labels = [c.s.names[0].clone(), c.s.names[1].clone(), legend(ow)]
+    for of in 0..3u64 { shots.push(Shot { of, r: Rect { x: 0, y: 0, w, h }, w: ow, h: oh, label: labels[of].clone() }) }
+    for k in apart_from_each_other(c.found.places, w, h, wide, wide * 9 / 16, ow / w) {
+        let (r, zoom) = closeup(c.found.places[k], w, h, wide, wide * 9 / 16)
+        let place = Rect { x: r.x + c.s.x, y: r.y + c.s.y, w: r.w, h: r.h }
+        let labels = ["${k + 1}: ${place.text()}", "x$zoom", ""]
+        for of in 0..3u64 { shots.push(Shot { of, r, w: r.w * zoom, h: r.h * zoom, label: labels[of].clone() }) }
+    }
+    let cells = draw(shots, c.s.pictures, c.f, a.gain)?
+    for k in 0..3u64 { overview(mut cells[k].picture, c.found, w, h) }
+    sheet(cells, 3)?
+}
+
+/// So many pairs are drawn, the worst ones.
+const ROWS: u64 = 4
+
+/// A row for each pair: all of the region if one was asked for, or if no place is worse than others, else the worst place.
+priv fn draw_pairs(a: Ask, two: Vec<(u64, u64)>, called: Vec<str>, words: (str, str), which: Vec<u64>) -> image.Image needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
+    let wide = (a.width - 4 * GAP) / 3
+    let cells: Vec<Cell> = []
+    for k in which {
+        let c = compare(a, a.names[two[k].0], a.names[two[k].1])?
+        let (w, h) = (c.f.w, c.f.h)
+        let (r, cw, ch, where) = if a.at.is_empty() && !c.found.places.is_empty() {
+            let (r, zoom) = closeup(c.found.places[0], w, h, wide, wide * 9 / 16)
+            (r, r.w * zoom, r.h * zoom, "${r.text()} x$zoom")
+        } else {
+            let (cw, ch) = fit(w, h, wide, wide)
+            (Rect { x: 0, y: 0, w, h }, cw, ch, "")
+        }
+        let labels = [if words.0.is_empty() { called[k].clone() } else { "${called[k]}: ${words.0}" }, "${words.1} $where".trim(), legend(cw)]
+        for one in move draw([Shot { of, r, w: cw, h: ch, label: labels[of].clone() } for of in 0..3u64], c.s.pictures, c.f, a.gain)? { cells.push(one) }
+    }
+    sheet(cells, 3)?
+}
+
+priv fn deliver(mut said: str, a: Ask, p: image.Image) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
+    let name = if a.out.is_empty() { free_name()? } else { a.out.clone() }
     save(p, name)?
-    say(mut said, "picture: $name, ${p.w}x${p.h}")
+    say(mut said, if a.out.is_empty() { name } else { "picture ${p.w}x${p.h}" })
 }
 
 priv fn flicker(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
@@ -187,33 +289,34 @@ priv fn flicker(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fai
         if w != full_w || h != full_h { fail Oops { why: "`${names[0]}` is ${full_w}x$full_h but `${names[frames.len()]}` is ${w}x$h" } }
         frames.push(light)
     }
-    let what = if a.at.is_empty() { "${full_w}x$full_h" } else { "${part.text()} of ${full_w}x$full_h" }
     let m = motion(frames, limit)
     let found = m.field.look(limit)
     let n = frames.len()
     let all = found.total()
-    let (back, step) = (0.0f64, 0.0f64)
+    let back = 0.0f64
     let worst: u64 = 1
     for t in 1..n {
         back += m.back[t]
-        step += m.step[t]
         if m.over[t] > m.over[worst] { worst = t }
     }
-    say(mut said, "$n pictures, ${names[0]} to ${names[n - 1]}, $what")
-    say(mut said, "to and fro ${round(back / (n - 2).to_f64(), 3)} on average; at some time over $limit: ${found.over(l)} px (${percent(found.over(l), all)}), over ${l * 3}: ${found.over(l * 3)} (${percent(found.over(l * 3), all)}), most ${found.most()}")
-    say(mut said, "from one picture to the next ${round(step / (n - 1).to_f64(), 3)} on average")
-    if m.over[worst] > 0 { say(mut said, "worst picture ${names[worst]}: ${percent(m.over[worst], all)} of it unlike both the one before and the one after") }
+    let mean = round(back / (n - 2).to_f64(), 2)
+    if found.over(l) == 0 { say(mut said, "nothing flickers over $limit, most ${found.most()}, mean $mean") }
+    else {
+        let more = if found.over(l * 3) > 0 { ", ${share(found.over(l * 3), all)} over ${l * 3}" } else { "" }
+        say(mut said, "${share(found.over(l), all)} flickers over $limit$more, most ${found.most()}, mean $mean")
+        say(mut said, "worst in ${names[worst]}, ${share(m.over[worst], all)}")
+    }
     say_places(mut said, found, limit, part.x, part.y)
-    if a.out.is_empty() { return }
+    if !a.draws { return }
     let (w, h) = (m.field.w, m.field.h)
     let whole = Rect { x: 0, y: 0, w, h }
     let wide = (a.width - 5 * GAP) / 4
     if found.places.is_empty() {
         let (ow, oh) = fit(w, h, wide * 2, wide * 2)
-        deliver(mut said, sheet([Cell { picture: heat(m.field, whole, ow, oh)?, label: "to and fro" }], 1)?, a.out)?
+        deliver(mut said, a, sheet([Cell { picture: heat(m.field, whole, ow, oh)?, label: "to and fro" }], 1)?)?
         return
     }
-    let close = apart_from_each_other(found.places, w, h, wide, wide * 3 / 4)
+    let close = apart_from_each_other(found.places, w, h, wide, wide * 3 / 4, 0)
     let views = [closeup(found.places[k], w, h, wide, wide * 3 / 4) for k in close]
     let moments = [worst_moment(frames, v.0) for v in views]
     // Each picture that is to be seen is read once, however many places it shows.
@@ -228,13 +331,13 @@ priv fn flicker(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fai
         let (k, (r, zoom), t) = (close[c], views[c], moments[c])
         let there = Rect { x: r.x + part.x, y: r.y + part.y, w: r.w, h: r.h }
         for i in t - 1..t + 2 { shots.push(Shot { of: nth[i], r: there, w: r.w * zoom, h: r.h * zoom, label: "${k + 1}: ${names[i]}" }) }
-        shots.push(Shot { of: shown.len(), r, w: r.w * zoom, h: r.h * zoom, label: "to and fro x$zoom" })
+        shots.push(Shot { of: shown.len(), r, w: r.w * zoom, h: r.h * zoom, label: "x$zoom" })
     }
     // Above, the whole picture and where in it.
     let (ow, oh) = fit(w, h, wide * 2 + GAP, wide * 2)
-    let top = draw([Shot { of: nth[worst], r: part, w: ow, h: oh, label: names[worst].clone() }, Shot { of: shown.len(), r: whole, w: ow, h: oh, label: "to and fro, worst of all: blue 8 red 24 yellow 64" }], shown, m.field)?
+    let top = draw([Shot { of: nth[worst], r: part, w: ow, h: oh, label: names[worst].clone() }, Shot { of: shown.len(), r: whole, w: ow, h: oh, label: "to and fro: ${legend(ow - std.num.min<u32>(ow, 12 * LETTER))}" }], shown, m.field, a.gain)?
     for k in 0..2u64 { overview(mut top[k].picture, found, w, h) }
-    deliver(mut said, stacked(sheet(top, 2)?, sheet(draw(shots, shown, m.field)?, 4)?)?, a.out)?
+    deliver(mut said, a, stacked(sheet(top, 2)?, sheet(draw(shots, shown, m.field, a.gain)?, 4)?)?)?
 }
 
 priv fn stacked(a: image.Image, b: image.Image) -> image.Image fails { Oops } {
@@ -246,7 +349,7 @@ priv fn stacked(a: image.Image, b: image.Image) -> image.Image fails { Oops } {
 
 priv fn find_spots(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
     if a.names.is_empty() { fail Oops { why: "spots takes one picture or more" } }
-    let s = same(a)?
+    let s = same(a, a.names)?
     let limit = a.over ?? 48
     let shots: Vec<Shot> = []
     let wide = (a.width - 5 * GAP) / 4
@@ -256,16 +359,13 @@ priv fn find_spots(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } 
         let found = spots(f, out, limit)
         let bright: u64 = 0
         for one in found { if one.bright { bright += 1 } }
-        say(mut said, "${s.names[k]}, ${s.what}: $bright bright and ${found.len() - bright} dark spots over $limit")
+        say(mut said, "${if s.names.len() > 1 { "${s.names[k]}: " } else { "" }}$bright bright and ${found.len() - bright} dark spots over $limit")
         for i in 0..std.num.min<u64>(SHOWN, found.len()) {
             let one = found[i]
-            let c = color_at(s.pictures[k], one.x, one.y)
-            let kind = if one.bright { "bright" } else { "dark" }
-            say(mut said, "  ${i + 1}  $kind at ${one.x + s.x},${one.y + s.y}  $c  ${one.n} px, by ${one.by}")
+            say(mut said, "${if one.bright { "bright" } else { "dark" }} ${one.x + s.x},${one.y + s.y} ${one.n} px by ${one.by}, color ${color_at(s.pictures[k], one.x, one.y)}")
         }
-        let places = out.look(limit)
-        if found.len() > SHOWN { say_places(mut said, places, limit, s.x, s.y) }
-        if !a.out.is_empty() {
+        if found.len() > SHOWN { say_places(mut said, out.look(limit), limit, s.x, s.y) }
+        if a.draws {
             for i in 0..std.num.min<u64>(4, found.len()) {
                 let one = found[i]
                 let r = Rect { x: one.x, y: one.y, w: 1, h: 1 }
@@ -274,10 +374,112 @@ priv fn find_spots(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } 
             }
         }
     }
-    if !a.out.is_empty() {
-        if shots.is_empty() { say(mut said, "no picture, as there is nothing to show") } else { deliver(mut said, sheet(draw(shots, s.pictures, Field { w: 0, h: 0, at: [] })?, 4)?, a.out)? }
+    if a.draws {
+        if shots.is_empty() { say(mut said, "no picture, as there is nothing to show") } else { deliver(mut said, a, sheet(draw(shots, s.pictures, no_field(), a.gain)?, 4)?)? }
     }
 }
+
+/// Which of them are the same, and where the groups differ.
+priv fn group(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
+    let n = a.names.len()
+    if n < 2 || n > 64 { fail Oops { why: "group takes from 2 to 64 pictures, and here are $n" } }
+    if a.at.len() > 1 { fail Oops { why: "`group` takes one --at" } }
+    let limit = a.over ?? 8
+    let s = same(a, a.names)?
+    let (w, h) = (s.pictures[0].w, s.pictures[0].h)
+    let all = w.to_u64() * h.to_u64()
+    let two: Vec<(u64, u64)> = []
+    for i in 0..n { for k in (i + 1)..n { two.push((i, k)) } }
+    let counted = std.tasks.par_map_dynamic(two, 1) { p => unlike(s.pictures[p.0], s.pictures[p.1], limit) }
+    let apart: Vec<u64> = Vec.filled(n * n, 0u64)
+    for k in 0..two.len() {
+        apart[two[k].0 * n + two[k].1] = counted[k]
+        apart[two[k].1 * n + two[k].0] = counted[k]
+    }
+    let most: Option<u64> = if a.allow is .Some(p) { .Some((std.num.max<f64>(p, 0.0) * all.to_f64() / 100.0).to_u64()) } else { .None }
+    let g = states(apart, n, most)
+    if g.n == 1 {
+        say(mut said, if g.within == 0 { "all the same, none over $limit" } else { "all the same: at most ${share(g.within, all)} over $limit between any two" })
+        if a.draws { say(mut said, "no picture, as there is nothing to show") }
+        return
+    }
+    let members: Vec<str> = []
+    for k in 0..g.n { members.push(std.text.join([s.names[i].clone() for i in 0..n if g.of[i] == k], " ")) }
+    // The first of each group stands for it.
+    let first: Vec<u64> = []
+    for k in 0..g.n {
+        let i: u64 = 0
+        while g.of[i] != k { i += 1 }
+        first.push(i)
+    }
+    let close: Vec<Close> = []
+    if g.n == n {
+        let far: u64 = 0
+        for v in apart { far = std.num.max<u64>(far, v) }
+        say(mut said, "all different: from ${share(g.between, all)} to ${share(far, all)} over $limit between any two")
+    } else {
+        say(mut said, std.text.join([letter(k) for k in g.of], " "))
+        for k in 0..g.n {
+            let c = closest(s.pictures, first, apart, n, k, limit)
+            let where = if c.places.is_empty() { "" } else { ", mostly at ${Rect { x: c.places[0].at.x + s.x, y: c.places[0].at.y + s.y, w: c.places[0].at.w, h: c.places[0].at.h }.text()}" }
+            say(mut said, "${letter(k)}: ${members[k]}; ${share(c.n, all)} from ${letter(c.to)}$where")
+            close.push(c)
+        }
+        say(mut said, "in a group at most ${share(g.within, all)} over $limit, between groups at least ${share(g.between, all)}")
+    }
+    // What differs between any of them is how far their lowest and highest are apart.
+    let f = differences(s.pictures[first[0]], s.pictures[first[1]])
+    for k in 2..g.n { f = higher(f, differences(s.pictures[first[0]], s.pictures[first[k]])) }
+    let found = f.look(limit)
+    if g.n == n { say_places(mut said, found, limit, s.x, s.y) }
+    if !a.draws { return }
+    let shown = std.num.min<u64>(g.n, 12)
+    let cols = if shown <= 4 { shown } else { (shown + 1) / 2 }
+    let wide = (a.width - GAP) / cols.to_u32() - GAP
+    let shots: Vec<Shot> = []
+    for k in 0..shown {
+        let label = "${letter(k)}: ${members[k]}"
+        if a.at.is_empty() && !found.places.is_empty() {
+            let (r, zoom) = closeup(found.places[0], w, h, wide, wide)
+            shots.push(Shot { of: first[k], r, w: r.w * zoom, h: r.h * zoom, label })
+        } else {
+            let (cw, ch) = fit(w, h, wide, a.width)
+            shots.push(Shot { of: first[k], r: Rect { x: 0, y: 0, w, h }, w: cw, h: ch, label })
+        }
+    }
+    let cells = draw(shots, s.pictures, no_field(), a.gain)?
+    // A frame where it differs from the group that is most like it.
+    for k in 0..std.num.min<u64>(close.len(), shown) {
+        if close[k].places.is_empty() { continue }
+        let (p, r) = (close[k].places[0].at, shots[k].r)
+        let (sx, sy) = (shots[k].w.to_f64() / r.w.to_f64(), shots[k].h.to_f64() / r.h.to_f64())
+        if p.x < r.x || p.y < r.y || p.x >= r.x + r.w || p.y >= r.y + r.h { continue }
+        frame(mut cells[k].picture, Rect { x: ((p.x - r.x).to_f64() * sx).to_u32(), y: ((p.y - r.y).to_f64() * sy).to_u32(), w: (p.w.to_f64() * sx).to_u32() + 1, h: (p.h.to_f64() * sy).to_u32() + 1 }, MARK)
+    }
+    deliver(mut said, a, sheet(cells, cols)?)?
+}
+
+/// The group that is most like another one, in how many pixels they differ and where.
+priv struct Close { to: u64, n: u64, places: Vec<Place> }
+
+priv fn closest(pictures: Vec<image.Image>, first: Vec<u64>, apart: Vec<u64>, n: u64, k: u64, limit: u8) -> Close needs { std.tasks.Tasks } {
+    let (to, least) = (k, std.u64.MAX)
+    for i in 0..first.len() {
+        let v = apart[first[k] * n + first[i]]
+        if i != k && v < least {
+            to = i
+            least = v
+        }
+    }
+    Close { to, n: least, places: differences(pictures[first[k]], pictures[first[to]]).look(limit).places }
+}
+
+priv fn letter(k: u64) -> str {
+    let all = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if k < 26 { all[k..k + 1].clone() } else { "${all[k - 26..k - 25]}2" }
+}
+
+priv fn no_field() -> Field { Field { w: 0, h: 0, at: [] } }
 
 /// Averages of a picture. Brightness is what Pillow's `convert("L")` gives.
 pub struct Tone { mean: f64, spread: f64, p1: u32, p50: u32, p99: u32, red: f64, green: f64, blue: f64, black: u64, blown: u64 }
@@ -347,102 +549,120 @@ priv fn channel_sums(p: [u8]) -> [u64; 5] {
     [r.reduce_add().to_u64(), g.reduce_add().to_u64(), b.reduce_add().to_u64(), black.to_u64(), blown.to_u64()]
 }
 
+/// Pictures, and the regions of each: its own if it has one behind its name, else those of `--at`, else all of it.
+priv struct Views { pictures: Vec<image.Image>, names: Vec<str>, parts: Vec<Vec<Rect>>, own: bool }
+
+priv fn views(a: Ask) -> Views needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
+    let own: Vec<Option<Region>> = []
+    let files: Vec<str> = []
+    let any = false
+    for word in a.names {
+        let (file, r) = part_of_name(word)
+        if r.is_some() { any = true }
+        files.push(file)
+        own.push(r)
+    }
+    let pictures = open(files)?
+    let parts: Vec<Vec<Rect>> = []
+    for k in 0..pictures.len() {
+        let (w, h) = (pictures[k].w, pictures[k].h)
+        if own[k] is .Some(r) { parts.push([r.of(w, h)?]) }
+        else if a.at.is_empty() { parts.push([Rect { x: 0, y: 0, w, h }]) }
+        else {
+            let some: Vec<Rect> = []
+            for r in a.at { some.push(r.of(w, h)?) }
+            parts.push(some)
+        }
+    }
+    Views { pictures, names: short(files), parts, own: any }
+}
+
 priv fn stats(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
     if a.names.is_empty() { fail Oops { why: "stats takes one picture or more" } }
-    let pictures = open(a.names)?
-    let names = short(a.names)
-    let rows: Vec<Vec<str>> = [["picture", "bright", "spread", "p1", "p50", "p99", "red", "green", "blue", "black", "blown"]]
-    for k in 0..pictures.len() {
-        if a.at.is_empty() { rows.push(tone_row(pictures[k], "${names[k]} ${pictures[k].w}x${pictures[k].h}")) }
-        for part in a.at {
-            let r = part.of(pictures[k].w, pictures[k].h)?
-            rows.push(tone_row(cut(pictures[k], r), "${names[k]} ${r.text()}"))
+    let v = views(a)?
+    // What is the same for all stands once, at the beginning.
+    let (w, h) = (v.pictures[0].w, v.pictures[0].h)
+    let one_size = true
+    for p in v.pictures { if p.w != w || p.h != h { one_size = false } }
+    say(mut said, "${if one_size { "${w}x$h" } else { "picture" }} bright spread p1 p50 p99 red green blue black blown")
+    for k in 0..v.pictures.len() {
+        for r in v.parts[k] {
+            let name = v.names[k].clone()
+            if !one_size { name.push(" ${v.pictures[k].w}x${v.pictures[k].h}") }
+            if v.own || a.at.len() > 1 { name.push(" ${r.text()}") }
+            say(mut said, tone_row(if r.w == v.pictures[k].w && r.h == v.pictures[k].h { v.pictures[k].clone() } else { cut(v.pictures[k], r) }, name))
         }
-    }
-    let wide: Vec<u64> = Vec.filled(11, 0u64)
-    for row in rows { for c in 0..11u64 { wide[c] = std.num.max<u64>(wide[c], row[c].len()) } }
-    for row in rows {
-        let line = ""
-        for c in 0..11u64 {
-            if c == 0 { line.push(row[c]) }
-            for _ in row[c].len()..wide[c] { line.push(" ") }
-            if c > 0 { line.push(row[c]) }
-            line.push("  ")
-        }
-        say(mut said, line.trim())
     }
 }
 
-priv fn tone_row(p: image.Image, name: str) -> Vec<str> needs { std.tasks.Tasks } {
+priv fn tone_row(p: image.Image, name: str) -> str needs { std.tasks.Tasks } {
     let t = Tone.of(p)
     let all = p.w.to_u64() * p.h.to_u64()
-    [name.clone(), round(t.mean, 2), round(t.spread, 2), "${t.p1}", "${t.p50}", "${t.p99}", round(t.red, 1), round(t.green, 1), round(t.blue, 1), percent(t.black, all), percent(t.blown, all)]
+    "$name ${round(t.mean, 1)} ${round(t.spread, 1)} ${t.p1} ${t.p50} ${t.p99} ${round(t.red, 1)} ${round(t.green, 1)} ${round(t.blue, 1)} ${share(t.black, all)} ${share(t.blown, all)}"
 }
 
-priv fn hex(v: u8) -> str {
-    let digits = "0123456789abcdef"
-    let (a, b) = ((v >> 4).to_u64(), (v & 15).to_u64())
-    "${digits[a..a + 1]}${digits[b..b + 1]}"
-}
-
+/// Red, green and blue.
 priv fn color_at(p: image.Image, x: u32, y: u32) -> str {
     let k = (y.to_u64() * p.w.to_u64() + x.to_u64()) * 4
-    let (r, g, b) = (p.pixels[k], p.pixels[k + 1], p.pixels[k + 2])
-    "#${hex(r)}${hex(g)}${hex(b)} ($r $g $b)"
+    "${p.pixels[k]} ${p.pixels[k + 1]} ${p.pixels[k + 2]}"
 }
 
+/// A line for each picture. With several points and several pictures one block for each point.
 priv fn px(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
     let names: Vec<str> = []
     let points: Vec<(u32, u32)> = []
     for word in a.names { if point(word) is .Some(p) { points.push(p) } else { names.push(word.clone()) } }
-    if names.is_empty() || points.is_empty() { fail Oops { why: "px takes pictures and then points: squint px a.png b.png 640,360 12,40" } }
+    if names.is_empty() || points.is_empty() { fail Oops { why: "px takes pictures and points: squint px a.png b.png 640,360 12,40. For the average of a region there is stats --at" } }
     let pictures = open(names)?
     let called = short(names)
     for p in points {
-        let line = "${p.0},${p.1}"
+        if points.len() > 1 && pictures.len() > 1 { say(mut said, "${p.0},${p.1}") }
         for k in 0..pictures.len() {
             if p.0 >= pictures[k].w || p.1 >= pictures[k].h { fail Oops { why: "${p.0},${p.1} is outside of `${called[k]}`, which is ${pictures[k].w}x${pictures[k].h}" } }
-            line.push("  ${called[k]} ${color_at(pictures[k], p.0, p.1)}")
+            let who = if pictures.len() > 1 { "${called[k]} " } else if points.len() > 1 { "${p.0},${p.1} " } else { "" }
+            say(mut said, "$who${color_at(pictures[k], p.0, p.1)}")
         }
-        say(mut said, line)
     }
 }
 
+/// Pictures in rows. With several regions each of them is a row, and each picture a column. The same part of two or three pictures stands side by side.
 priv fn side_by_side(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
     if a.names.is_empty() { fail Oops { why: "sheet takes one picture or more" } }
-    if a.out.is_empty() { fail Oops { why: "sheet needs a file to write: -o out.png" } }
-    let pictures = open(a.names)?
-    let names = short(a.names)
-    let n = pictures.len()
+    let v = views(a)?
+    let n = v.pictures.len()
+    if v.own && a.at.len() > 1 { fail Oops { why: "either several --at for all pictures, or a region behind each name" } }
     let shots: Vec<Shot> = []
-    let parts: Vec<Region> = if a.at.is_empty() { [Region { x: 0.0, y: 0.0, w: 1.0, h: 1.0, parts: true }] } else { a.at.clone() }
-    for part in parts {
+    for row in 0..std.num.max<u64>(a.at.len(), 1) {
         for of in 0..n {
-            let r = part.of(pictures[of].w, pictures[of].h)?
-            shots.push(Shot { of, r, w: r.w, h: r.h, label: if a.at.is_empty() { names[of].clone() } else { "${names[of]} ${r.text()}" } })
+            let r = v.parts[of][row]
+            shots.push(Shot { of, r, w: r.w, h: r.h, label: if v.own || a.at.len() > 1 { "${v.names[of]} ${r.text()}" } else { v.names[of].clone() } })
         }
     }
-    let cols = if a.cols > 0 { a.cols } else if a.at.len() > 1 || (a.at.len() == 1 && n <= 6) { n } else { columns(shots, a.width) }
+    let cols = std.num.min<u64>(shots.len(), if a.cols > 0 { a.cols } else if n > 1 && (a.at.len() > 1 || n <= 3 && (v.own || a.at.len() == 1)) { n } else { columns(shots, a.width) })
+    if !a.titles.is_empty() && a.titles.len() != shots.len() && a.titles.len() != cols {
+        fail Oops { why: "--names has ${a.titles.len()} names, but there are ${shots.len()} pictures in $cols columns. Give one for each picture or one for each column" }
+    }
     let wide = (a.width - GAP) / cols.to_u32() - GAP
     for k in 0..shots.len() {
         let r = shots[k].r
         let (w, h) = if a.zoom > 0 { (r.w * a.zoom, r.h * a.zoom) } else { fit(r.w, r.h, wide, a.width) }
         shots[k].w = w
         shots[k].h = h
-        if w / r.w > 1 { shots[k].label.push(" x${w / r.w}") }
+        if !a.titles.is_empty() { shots[k].label = a.titles[k % a.titles.len()].trim() }
+        else if w / r.w > 1 { shots[k].label.push(" x${w / r.w}") }
     }
-    deliver(mut said, sheet(draw(shots, pictures, Field { w: 0, h: 0, at: [] })?, std.num.min<u64>(cols, shots.len()))?, a.out)?
+    deliver(mut said, a, sheet(draw(shots, v.pictures, no_field(), a.gain)?, cols)?)?
 }
 
-/// As many columns as make the pictures largest on a sheet that is not higher than wide.
+/// As many columns as make the pictures largest on a sheet that is not higher than wide. If more columns are as good as fewer, more: that is a lower sheet.
 priv fn columns(parts: Vec<Shot>, width: u32) -> u64 {
     let (best, most): (u64, u64) = (1, 0)
     for cols in 1..=std.num.min<u64>(parts.len(), 12) {
-        let wide = width / cols.to_u32()
+        let wide = (width - GAP) / cols.to_u32() - GAP
         let high = width / ((parts.len() + cols - 1) / cols).to_u32()
         let (w, h) = fit(parts[0].w, parts[0].h, wide, std.num.max<u32>(high, 1))
         let size = w.to_u64() * h.to_u64()
-        if size > most {
+        if size >= most {
             most = size
             best = cols
         }

@@ -79,3 +79,108 @@ priv fn brighten(p: [u8], mut out: [u8]) {
 }
 
 pub fn bright(r: u8, g: u8, b: u8) -> u8 { ((r.to_u32() * 19595 + g.to_u32() * 38470 + b.to_u32() * 7471 + 32768) >> 16).to_u8() }
+
+/// How much each number of `a` is higher than that of `b`, 0 where it is not.
+pub fn above(a: Field, b: Field) -> Field needs { std.tasks.Tasks } requires a.w == b.w && a.h == b.h {
+    let at = Vec.zeroed_u8(a.at.len())
+    let row = (a.w * TILE).to_u64()
+    let (pa, pb): ([u8], [u8]) = (a.at, b.at)
+    std.tasks.par_for_chunks_mut(mut at, row) { k, mut out =>
+        let from = k * row
+        let i: u64 = 0
+        while i + 32 <= out.len() {
+            std.simd.u8x32.load(pa, from + i).sat_sub(std.simd.u8x32.load(pb, from + i)).store(mut out, i)
+            i += 32
+        }
+        while i < out.len() {
+            out[i] = if pa[from + i] > pb[from + i] { pa[from + i] - pb[from + i] } else { 0 }
+            i += 1
+        }
+    }
+    Field { w: a.w, h: a.h, at }
+}
+
+/// The higher one of both numbers.
+pub fn higher(a: Field, b: Field) -> Field requires a.at.len() == b.at.len() {
+    let at = Vec.zeroed_u8(a.at.len())
+    let i: u64 = 0
+    while i + 32 <= at.len() {
+        std.simd.u8x32.load(a.at, i).max(std.simd.u8x32.load(b.at, i)).store(mut at, i)
+        i += 32
+    }
+    while i < at.len() {
+        at[i] = std.num.max<u8>(a.at[i], b.at[i])
+        i += 1
+    }
+    Field { w: a.w, h: a.h, at }
+}
+
+/// The lowest number of the `n` by `n` around each pixel, as Pillow's `MinFilter(n)` gives it. What is thinner than that goes away: edges, wires, grain.
+pub fn Field.thinned(f: Field, n: u32) -> Field needs { std.tasks.Tasks } requires n % 2 == 1 {
+    let (w, h, r) = (f.w.to_u64(), f.h.to_u64(), (n / 2).to_u64())
+    let row = w * TILE.to_u64()
+    let flat = Vec.zeroed_u8(f.at.len())
+    let numbers: [u8] = f.at
+    std.tasks.par_for_chunks_mut(mut flat, row) { k, mut out => for y in 0..out.len() / w { lowest_beside(numbers[k * row + y * w..k * row + (y + 1) * w], r, mut out, y * w) } }
+    let at = Vec.zeroed_u8(f.at.len())
+    let across: [u8] = flat
+    std.tasks.par_for_chunks_mut(mut at, row) { k, mut out =>
+        for y in 0..out.len() / w {
+            let here = k * TILE.to_u64() + y
+            for other in here.saturating_sub(r)..std.num.min<u64>(here + r + 1, h) { lower(across[other * w..(other + 1) * w], other == here.saturating_sub(r), mut out, y * w) }
+        }
+    }
+    Field { w: f.w, h: f.h, at }
+}
+
+priv fn lowest_beside(row: [u8], r: u64, mut out: [u8], to: u64) {
+    let w = row.len()
+    let x: u64 = 0
+    while x < w {
+        if x >= r && x + r + 32 <= w {
+            let v = std.simd.u8x32.load(row, x - r)
+            for k in 1..=2 * r { v = v.min(std.simd.u8x32.load(row, x - r + k)) }
+            v.store(mut out, to + x)
+            x += 32
+        } else {
+            let v: u8 = 255
+            for k in x.saturating_sub(r)..std.num.min<u64>(x + r + 1, w) { if row[k] < v { v = row[k] } }
+            out[to + x] = v
+            x += 1
+        }
+    }
+}
+
+/// Puts a row into `out`, the first one as it is, and of the others what is lower.
+priv fn lower(row: [u8], first: bool, mut out: [u8], to: u64) {
+    let x: u64 = 0
+    while x + 32 <= row.len() {
+        let v = std.simd.u8x32.load(row, x)
+        (if first { v } else { v.min(std.simd.u8x32.load(out, to + x)) }).store(mut out, to + x)
+        x += 32
+    }
+    while x < row.len() {
+        if first || row[x] < out[to + x] { out[to + x] = row[x] }
+        x += 1
+    }
+}
+
+/// How many pixels differ by more than `limit` in some channel: what `differences` and `Found.over` would say, without anything in between.
+pub fn unlike(a: image.Image, b: image.Image, limit: u8) -> u64 requires a.w == b.w && a.h == b.h {
+    let color = std.simd.u8x32.from_array(COLOR)
+    let limits = std.simd.u8x32.splat(limit)
+    let (pa, pb): ([u8], [u8]) = (a.pixels, b.pixels)
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 32 <= pa.len() {
+        let (va, vb) = (std.simd.u8x32.load(pa, i), std.simd.u8x32.load(pb, i))
+        let over = (((va.sat_sub(vb) | vb.sat_sub(va)) & color) > limits).bitmask()
+        n += ((over | over >> 1 | over >> 2) & 0x1111_1111).popcount().to_u64()
+        i += 32
+    }
+    while i < pa.len() {
+        if largest(apart(pa[i], pb[i]), apart(pa[i + 1], pb[i + 1]), apart(pa[i + 2], pb[i + 2])) > limit { n += 1 }
+        i += 4
+    }
+    n
+}

@@ -133,15 +133,28 @@ pub struct Cell { picture: image.Image, label: str }
 /// What is to be seen in a cell: `r` of the picture `of`, or of the field if `of` is one more than there are pictures, at `w` by `h`.
 pub struct Shot { of: u64, r: Rect, w: u32, h: u32, label: str }
 
-/// Draws all of them at once.
-pub fn draw(shots: Vec<Shot>, pictures: Vec<image.Image>, f: Field) -> Vec<Cell> needs { std.tasks.Tasks } fails { Oops } {
-    let drawn = std.tasks.par_map_dynamic(shots, 1) { s => try { if s.of < pictures.len() { scaled(pictures[s.of], s.r, s.w, s.h)? } else { heat(f, s.r, s.w, s.h)? } } }
+/// Draws all of them at once. Pictures get `gain` times as bright, which numbers never see.
+pub fn draw(shots: Vec<Shot>, pictures: Vec<image.Image>, f: Field, gain: f64) -> Vec<Cell> needs { std.tasks.Tasks } fails { Oops } {
+    let drawn = std.tasks.par_map_dynamic(shots, 1) { s => try { if s.of < pictures.len() { lit(scaled(pictures[s.of], s.r, s.w, s.h)?, gain) } else { heat(f, s.r, s.w, s.h)? } } }
     let cells: Vec<Cell> = []
     for p in move drawn { cells.push(Cell { picture: p?, label: shots[cells.len()].label.clone() }) }
     cells
 }
 
+priv fn lit(move p: image.Image, gain: f64) -> image.Image {
+    if gain == 1.0 { return p }
+    let to: Vec<u8> = [std.num.min<f64>(std.f64.round(v.to_f64() * gain), 255.0).to_u32().to_u8() for v in 0..256u64]
+    let k: u64 = 0
+    while k < p.pixels.len() {
+        for c in 0..3u64 { p.pixels[k + c] = to[p.pixels[k + c]] }
+        k += 4
+    }
+    p
+}
+
 const GAP: u32 = 6
+/// Pixels need not be larger than this to be told apart, and a larger picture costs more to look at.
+const MOST_ZOOM: u32 = 8
 
 /// Cells in rows of `cols`, each with its label above it, where it covers nothing.
 pub fn sheet(cells: Vec<Cell>, cols: u64) -> image.Image fails { Oops } {
@@ -172,9 +185,9 @@ pub fn sheet(cells: Vec<Cell>, cols: u64) -> image.Image fails { Oops } {
     out
 }
 
-/// The largest size for `w` by `h` in a cell: a whole number of times larger, so that every pixel stays a square, or smaller by whatever it takes.
+/// The largest size for `w` by `h` in a cell: a whole number of times larger, up to 8, so that every pixel stays a square, or smaller by whatever it takes.
 pub fn fit(w: u32, h: u32, wide: u32, high: u32) -> (u32, u32) {
-    let k = std.num.min<u32>(wide / w, high / h)
+    let k = std.num.min<u32>(MOST_ZOOM, std.num.min<u32>(wide / w, high / h))
     if k >= 1 { return (w * k, h * k) }
     if w.to_u64() * high.to_u64() > h.to_u64() * wide.to_u64() {
         (wide, std.num.max<u32>(1, (h.to_u64() * wide.to_u64() / w.to_u64()).to_u32()))

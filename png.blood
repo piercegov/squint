@@ -4,6 +4,9 @@ namespace squint
 /// So many bytes of rows are packed as one. In smaller strips less is found again, and in larger ones the last processor is waited for longer.
 const STRIP: u64 = 160_000
 
+/// What every PNG from here has in it, so that it can be told from pictures of others.
+pub const SIGNED: str = "Software\0squint"
+
 /// `chunk` is ready for the file. `sum` is the Adler-32 of the `n` bytes that were packed.
 priv struct Strip { chunk: Vec<u8>, sum: u64, n: u64 }
 
@@ -19,6 +22,7 @@ pub fn write_png(p: image.Image) -> Vec<u8> needs { std.tasks.Tasks } {
     for v in [p.w, p.h] { big(mut head, v) }
     head.push_bytes([8, 2, 0, 0, 0])
     out.push_bytes(chunk(b"IHDR", head))
+    out.push_bytes(chunk(b"tEXt", std.bytes.of_str(SIGNED)))
     out.push_bytes(chunk(b"IDAT", [0x78, 0x01]))
     let (a, b): (u64, u64) = (1, 0)
     for s in strips {

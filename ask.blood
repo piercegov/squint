@@ -4,24 +4,38 @@ namespace squint
 /// Something the person who asked can put right. `why` says what is wrong and what to do.
 pub struct Oops { why: str }
 
+/// What counts as a change: any, or only what is darker or brighter in the new picture.
+@derive(Copy, Eq)
+pub enum Side { Both, Darker, Brighter }
+
 pub struct Ask {
     verb: str
     names: Vec<str>
+    /// Whether there was an `-o`. If `out` is empty, the file gets a name of our own.
+    draws: bool = false
     out: str = ""
+    /// The file for `-o` came before a picture. Then it may be a picture as well, for someone who wanted no name.
+    doubtful: bool = false
     over: Option<u8> = .None
     at: Vec<Region>
     zoom: u32 = 0
     cols: u64 = 0
-    width: u32 = 1800
+    width: u32 = 1200
     allow: Option<f64> = .None
+    side: Side = .Both
+    solid: u32 = 1
+    gain: f64 = 1.0
+    titles: Vec<str>
 }
 
 /// `x,y,w,h`. In pixels, or in parts of the picture if there is a point in any of them.
 @derive(Copy)
 pub struct Region { x: f64, y: f64, w: f64, h: f64, parts: bool }
 
+const OPTIONS: str = "There are -o, --at, --over, --darker, --brighter, --solid, --allow, --gain, --names, --cols, --zoom and --width"
+
 pub fn Ask.read(args: Vec<str>) -> Ask fails { Oops } {
-    let a = Ask { verb: args[0].clone(), names: [], at: [] }
+    let a = Ask { verb: args[0].clone(), names: [], at: [], titles: [] }
     let k: u64 = 1
     while k < args.len() {
         let word = args[k].clone()
@@ -30,19 +44,76 @@ pub fn Ask.read(args: Vec<str>) -> Ask fails { Oops } {
             a.names.push(word)
             continue
         }
-        if k >= args.len() { fail Oops { why: "`$word` needs something after it" } }
-        let value = args[k].clone()
-        k += 1
-        if word == "-o" || word == "--out" { a.out = value }
-        else if word == "--over" { a.over = .Some(whole(word, value, 254)?.to_u8()) }
-        else if word == "--at" { a.at.push(Region.read(value)?) }
+        if word == "--darker" {
+            a.side = .Darker
+            continue
+        }
+        if word == "--brighter" {
+            a.side = .Brighter
+            continue
+        }
+        if word == "-o" || word == "--out" {
+            a.draws = true
+            if k < args.len() && names_a_file(args[k]) {
+                a.out = args[k].clone()
+                k += 1
+                a.doubtful = k < args.len() && !args[k].starts_with("-")
+            } else if k < args.len() && !args[k].starts_with("-") && !is_picture(args[k]) && point(args[k]).is_none() {
+                fail Oops { why: "`-o ${args[k]}`: the name has to end in .png or .jpg. Without a name, squint takes one of its own and says which" }
+            }
+            continue
+        }
+        // `--over=12` is as good as `--over 12`.
+        let value = ""
+        if (try word.find("=")).ok() is .Some(at) {
+            value = word[at + 1..word.len()].clone()
+            word = word[0..at].clone()
+        } else {
+            if k >= args.len() { fail Oops { why: "`$word` needs something after it" } }
+            value = args[k].clone()
+            k += 1
+        }
+        if word == "--over" { a.over = .Some(whole(word, value, 254)?.to_u8()) }
+        else if word == "--at" {
+            // For `px` a point is what one wants to look at.
+            if a.verb == "px" && point(value).is_some() { a.names.push(value) } else { a.at.push(Region.read(value)?) }
+        }
         else if word == "--zoom" { a.zoom = whole(word, value, 32)?.to_u32() }
         else if word == "--cols" { a.cols = whole(word, value, 64)? }
         else if word == "--width" { a.width = std.num.max<u32>(200, whole(word, value, 10000)?.to_u32()) }
         else if word == "--allow" { a.allow = .Some(number(value) catch { std.Malformed { .. } => fail Oops { why: "`--allow $value`: that is no number of percent" } }) }
-        else { fail Oops { why: "there is no `$word`. There are -o, --over, --at, --zoom, --cols, --width and --allow" } }
+        else if word == "--solid" {
+            a.solid = whole(word, value, 31)?.to_u32()
+            if a.solid % 2 == 0 { fail Oops { why: "`--solid $value`: it has to be odd, as ${a.solid + 1}, so that a pixel is in the middle" } }
+        }
+        else if word == "--gain" {
+            a.gain = number(value) catch { std.Malformed { .. } => fail Oops { why: "`--gain $value`: that is no number. 1.8 makes pictures nearly twice as bright" } }
+            if !(a.gain > 0.0 && a.gain <= 1000.0) { fail Oops { why: "`--gain $value`: it has to be more than 0 and at most 1000" } }
+        }
+        else if word == "--names" { a.titles = value.split(",") }
+        else { fail Oops { why: "there is no `$word`. $OPTIONS" } }
     }
     a
+}
+
+/// What `-o` can write.
+priv fn names_a_file(word: str) -> bool {
+    if word.starts_with("-") { return false }
+    let small = std.text.ascii_lower_str(word)
+    small.ends_with(".png") || small.ends_with(".jpg") || small.ends_with(".jpeg")
+}
+
+priv fn is_picture(word: str) -> bool {
+    let small = std.text.ascii_lower_str(word)
+    for end in [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".qoi", ".ppm"] { if small.ends_with(end) || small.contains("$end@") { return true } }
+    false
+}
+
+/// `a.png@10,20,30,40` is a picture and a region of it.
+pub fn part_of_name(word: str) -> (str, Option<Region>) {
+    let at = std.text.rfind(word, "@") catch { NotFound { .. } => return (word.clone(), .None) }
+    let r = Region.read(word[at + 1..word.len()]) catch { Oops { .. } => return (word.clone(), .None) }
+    (word[0..at].clone(), .Some(r))
 }
 
 priv fn whole(word: str, value: str, most: u64) -> u64 fails { Oops } {
