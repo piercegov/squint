@@ -41,7 +41,7 @@ Each verb fills a `Field`, one number for each pixel (`pixels.blood`, `motion.bl
 
 ## Where the time goes
 
-Two pictures in 4K compared and drawn take about 43 ms on a Ryzen 7 7800X3D, and about 27 of these are the decoding of two PNGs at once. A PNG is one stream that has to be read from its start, so that is the least it takes. All else runs on all processors: `png.blood` packs strips of rows on their own and `pack.blood` is the coder for that, which makes files 3 to 13% larger than one pass over the whole picture would. What was tried and gave nothing: LTO, PGO, QOI. `--opt=s` makes the program a quarter smaller and slower by about as much.
+Two pictures in 4K compared and drawn take about 43 ms on a Ryzen 7 7800X3D, and about 27 of these are the decoding of two PNGs at once. A PNG is one stream that has to be read from its start, so that is the least it takes. All else runs on all processors: `png.blood` packs strips of rows on their own and `pack.blood` is the coder for that, which makes files 3 to 21% larger than one pass over the whole picture would. What was tried and gave nothing: LTO, PGO, QOI. `--opt=s` makes the program a quarter smaller and slower by about as much.
 
 ## Tests
 
