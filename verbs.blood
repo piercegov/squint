@@ -188,7 +188,10 @@ priv fn diff(a: Ask, mut said: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } 
         if c.found.over(0) == 0 { return 0 }
         say(mut said, tones(c.s))
         say_places(mut said, c.found, limit, c.s.x, c.s.y)
-        if a.draws { deliver(mut said, a, draw_diff(a, c)?)? }
+        if a.draws {
+            let (p, light) = draw_diff(a, c)?
+            deliver(mut said, a, p, light)?
+        }
         return if too_much { 1 } else { 0 }
     }
     let words = sides(a.names, two)
@@ -212,13 +215,16 @@ priv fn diff(a: Ask, mut said: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } 
     }
     if a.draws {
         if order.is_empty() { say(mut said, "no picture, as there is nothing to show") }
-        else { deliver(mut said, a, draw_pairs(a, two, called, words ?? ("", ""), [one.1 for one in order.slice(0, std.num.min<u64>(ROWS, order.len()))])?)? }
+        else {
+            let (p, light) = draw_pairs(a, two, called, words ?? ("", ""), [one.1 for one in order.slice(0, std.num.min<u64>(ROWS, order.len()))])?
+            deliver(mut said, a, p, light)?
+        }
     }
     if too_much { 1 } else { 0 }
 }
 
 /// The two pictures and the difference, and below that the worst places.
-priv fn draw_diff(a: Ask, c: Compared) -> image.Image needs { std.tasks.Tasks } fails { Oops } {
+priv fn draw_diff(a: Ask, c: Compared) -> (image.Image, f64) needs { std.tasks.Tasks } fails { Oops } {
     let wide = (a.width - 4 * GAP) / 3
     let (w, h) = (c.f.w, c.f.h)
     let (ow, oh) = fit(w, h, wide, wide)
@@ -233,14 +239,15 @@ priv fn draw_diff(a: Ask, c: Compared) -> image.Image needs { std.tasks.Tasks } 
     }
     let cells = draw(shots, c.s.pictures, c.f, a.gain)?
     for k in 0..3u64 { overview(mut cells[k].picture, c.found, w, h) }
-    sheet(cells, 3)?
+    let light = light_of(cells)
+    (sheet(cells, 3)?, light)
 }
 
 /// So many pairs are drawn, the worst ones.
 const ROWS: u64 = 4
 
 /// A row for each pair: all of the region if one was asked for, or if no place is worse than others, else the worst place.
-priv fn draw_pairs(a: Ask, two: Vec<(u64, u64)>, called: Vec<str>, words: (str, str), which: Vec<u64>) -> image.Image needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
+priv fn draw_pairs(a: Ask, two: Vec<(u64, u64)>, called: Vec<str>, words: (str, str), which: Vec<u64>) -> (image.Image, f64) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
     let wide = (a.width - 4 * GAP) / 3
     let cells: Vec<Cell> = []
     for k in which {
@@ -256,10 +263,13 @@ priv fn draw_pairs(a: Ask, two: Vec<(u64, u64)>, called: Vec<str>, words: (str, 
         let labels = [if words.0.is_empty() { called[k].clone() } else { "${called[k]}: ${words.0}" }, "${words.1} $where".trim(), legend(cw)]
         for one in move draw([Shot { of, r, w: cw, h: ch, label: labels[of].clone() } for of in 0..3u64], c.s.pictures, c.f, a.gain)? { cells.push(one) }
     }
-    sheet(cells, 3)?
+    let light = light_of(cells)
+    (sheet(cells, 3)?, light)
 }
 
-priv fn deliver(mut said: str, a: Ask, p: image.Image) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
+/// Where the picture is comes last. If what it shows is so dark that one sees little, `light` below 40, it says so before anyone has opened it.
+priv fn deliver(mut said: str, a: Ask, p: image.Image, light: f64) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
+    if a.gain == 1.0 && light >= 1.0 && light < 40.0 { say(mut said, "dark, --gain ${std.num.min<u32>((80.0 / light).to_u32(), 8)} shows more") }
     let name = if a.out.is_empty() { free_name()? } else { a.out.clone() }
     save(p, name)?
     say(mut said, if a.out.is_empty() { name } else { "picture ${p.w}x${p.h}" })
@@ -313,7 +323,7 @@ priv fn flicker(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fai
     let wide = (a.width - 5 * GAP) / 4
     if found.places.is_empty() {
         let (ow, oh) = fit(w, h, wide * 2, wide * 2)
-        deliver(mut said, a, sheet([Cell { picture: heat(m.field, whole, ow, oh)?, label: "to and fro" }], 1)?)?
+        deliver(mut said, a, sheet([Cell { picture: heat(m.field, whole, ow, oh)?, label: "to and fro" }], 1)?, -1.0)?
         return
     }
     let close = apart_from_each_other(found.places, w, h, wide, wide * 3 / 4, 0)
@@ -337,7 +347,8 @@ priv fn flicker(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fai
     let (ow, oh) = fit(w, h, wide * 2 + GAP, wide * 2)
     let top = draw([Shot { of: nth[worst], r: part, w: ow, h: oh, label: names[worst].clone() }, Shot { of: shown.len(), r: whole, w: ow, h: oh, label: "to and fro: ${legend(ow - std.num.min<u32>(ow, 12 * LETTER))}" }], shown, m.field, a.gain)?
     for k in 0..2u64 { overview(mut top[k].picture, found, w, h) }
-    deliver(mut said, a, stacked(sheet(top, 2)?, sheet(draw(shots, shown, m.field, a.gain)?, 4)?)?)?
+    let light = light_of(top)
+    deliver(mut said, a, stacked(sheet(top, 2)?, sheet(draw(shots, shown, m.field, a.gain)?, 4)?)?, light)?
 }
 
 priv fn stacked(a: image.Image, b: image.Image) -> image.Image fails { Oops } {
@@ -375,7 +386,11 @@ priv fn find_spots(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } 
         }
     }
     if a.draws {
-        if shots.is_empty() { say(mut said, "no picture, as there is nothing to show") } else { deliver(mut said, a, sheet(draw(shots, s.pictures, no_field(), a.gain)?, 4)?)? }
+        if shots.is_empty() { say(mut said, "no picture, as there is nothing to show") } else {
+            let cells = draw(shots, s.pictures, no_field(), a.gain)?
+            let light = light_of(cells)
+            deliver(mut said, a, sheet(cells, 4)?, light)?
+        }
     }
 }
 
@@ -456,7 +471,8 @@ priv fn group(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fails
         if p.x < r.x || p.y < r.y || p.x >= r.x + r.w || p.y >= r.y + r.h { continue }
         frame(mut cells[k].picture, Rect { x: ((p.x - r.x).to_f64() * sx).to_u32(), y: ((p.y - r.y).to_f64() * sy).to_u32(), w: (p.w.to_f64() * sx).to_u32() + 1, h: (p.h.to_f64() * sy).to_u32() + 1 }, MARK)
     }
-    deliver(mut said, a, sheet(cells, cols)?)?
+    let light = light_of(cells)
+    deliver(mut said, a, sheet(cells, cols)?, light)?
 }
 
 /// The group that is most like another one, in how many pixels they differ and where.
@@ -651,7 +667,9 @@ priv fn side_by_side(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks 
         if !a.titles.is_empty() { shots[k].label = a.titles[k % a.titles.len()].trim() }
         else if w / r.w > 1 { shots[k].label.push(" x${w / r.w}") }
     }
-    deliver(mut said, a, sheet(draw(shots, v.pictures, no_field(), a.gain)?, cols)?)?
+    let cells = draw(shots, v.pictures, no_field(), a.gain)?
+    let light = light_of(cells)
+    deliver(mut said, a, sheet(cells, cols)?, light)?
 }
 
 /// As many columns as make the pictures largest on a sheet that is not higher than wide. If more columns are as good as fewer, more: that is a lower sheet.

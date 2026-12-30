@@ -235,6 +235,20 @@ test "a picture without a name gets the next number, and only the last hundred s
     }
 }
 
+test "who draws a dark picture hears it before the path, unless there was a gain" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        for (name, v) in [("night-a.png", 25u8), ("night-b.png", 26), ("day-a.png", 90), ("day-b.png", 91), ("black.png", 0)] { save(gray(60, 40) { _, _ => v }, name)? }
+        assert run(["sheet", "night-a.png"])? == 0
+        assert run(["sheet", "night-a.png", "--gain", "3"])? == 0
+        assert run(["sheet", "day-a.png"])? == 0
+        assert run(["sheet", "black.png"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "dark, --gain 3 shows more\n/tmp/squint/1.png\n/tmp/squint/2.png\n/tmp/squint/3.png\n/tmp/squint/4.png\n"
+        assert run(["diff", "night-a.png", "night-b.png", "--over", "0", "-o"])? == 0
+        assert run(["group", "night-a.png", "night-b.png", "--over", "0", "-o"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.split("dark, --gain 3").len() == 4
+    }
+}
+
 test "a picture of someone else is not written over when it may have been meant to be read" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
         let p = gray(20, 20) { _, _ => 100 }

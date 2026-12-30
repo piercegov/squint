@@ -127,18 +127,54 @@ priv fn blend(a: u32, b: u32, part: u32, whole: u32) -> u32 {
     out
 }
 
-/// One picture of a sheet and what is written over it.
-pub struct Cell { picture: image.Image, label: str }
+/// One picture of a sheet and what is written over it. `light` is how bright it is on average before any gain, or less than 0 if that is not known.
+pub struct Cell { picture: image.Image, label: str, light: f64 = -1.0 }
 
 /// What is to be seen in a cell: `r` of the picture `of`, or of the field if `of` is one more than there are pictures, at `w` by `h`.
 pub struct Shot { of: u64, r: Rect, w: u32, h: u32, label: str }
 
 /// Draws all of them at once. Pictures get `gain` times as bright, which numbers never see.
 pub fn draw(shots: Vec<Shot>, pictures: Vec<image.Image>, f: Field, gain: f64) -> Vec<Cell> needs { std.tasks.Tasks } fails { Oops } {
-    let drawn = std.tasks.par_map_dynamic(shots, 1) { s => try { if s.of < pictures.len() { lit(scaled(pictures[s.of], s.r, s.w, s.h)?, gain) } else { heat(f, s.r, s.w, s.h)? } } }
+    let drawn = std.tasks.par_map_dynamic(shots, 1) { s => try {
+        if s.of < pictures.len() {
+            let p = scaled(pictures[s.of], s.r, s.w, s.h)?
+            let light = lightness(p)
+            (lit(move p, gain), light)
+        } else {
+            let p = heat(f, s.r, s.w, s.h)?
+            (move p, -1.0f64)
+        }
+    } }
     let cells: Vec<Cell> = []
-    for p in move drawn { cells.push(Cell { picture: p?, label: shots[cells.len()].label.clone() }) }
+    for one in move drawn {
+        let (picture, light) = one?
+        cells.push(Cell { picture, label: shots[cells.len()].label.clone(), light })
+    }
     cells
+}
+
+/// About how bright a picture is, from some of its pixels.
+priv fn lightness(p: image.Image) -> f64 {
+    let (sum, n): (u64, u64) = (0, 0)
+    let k: u64 = 0
+    while k < p.pixels.len() {
+        sum += bright(p.pixels[k], p.pixels[k + 1], p.pixels[k + 2]).to_u64()
+        n += 1
+        k += 28
+    }
+    sum.to_f64() / std.num.max<u64>(n, 1).to_f64()
+}
+
+/// How bright the pictures of a sheet are on average, less than 0 if there are none.
+pub fn light_of(cells: Vec<Cell>) -> f64 {
+    let (sum, n) = (0.0f64, 0.0f64)
+    for c in cells {
+        if c.light >= 0.0 {
+            sum += c.light
+            n += 1.0
+        }
+    }
+    if n > 0.0 { sum / n } else { -1.0 }
 }
 
 priv fn lit(move p: image.Image, gain: f64) -> image.Image {
