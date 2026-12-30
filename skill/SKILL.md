@@ -51,4 +51,4 @@ in 1:
 - All but `sheet`, `stats` and `px` need one size. Take pictures again rather than scale them.
 - HDR and depth are read as 8 bits, alpha not at all.
 
-If you write the same Python for pictures twice, tell the user: it may belong in `squint` (`~/Documents/dev/squint`).
+If you write the same Python for pictures twice, tell the user: it may belong in `squint` (its source is the folder this skill is linked to, or github.com/piercegov/squint).
