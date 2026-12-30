@@ -115,7 +115,7 @@ def sheet(a, where, folder):
     if w > 200:
         ask("sheet", where, "--width", 200, "-o", out)
         got = np.asarray(Image.open(out).convert("RGB")).astype(int); high = got.shape[0] - 30; wide = got.shape[1] - 12
-        want = np.asarray(Image.fromarray(a).convert("RGBA").resize((wide, high), Image.LANCZOS).convert("RGB")).astype(int)
+        want = np.asarray(Image.fromarray(a).convert("RGBA").resize((wide, high), Image.HAMMING).convert("RGB")).astype(int)
         assert np.abs(got[24:24 + high, 6:6 + wide] - want).max() <= 0, "made smaller in another way than Pillow does"
 
 

@@ -1,0 +1,59 @@
+/// Writes PNGs on all processors at once.
+namespace squint
+
+/// So many bytes of rows are packed as one. In smaller strips less is found again, and in larger ones the last processor is waited for longer.
+const STRIP: u64 = 160_000
+
+/// `chunk` is ready for the file. `sum` is the Adler-32 of the `n` bytes that were packed.
+priv struct Strip { chunk: Vec<u8>, sum: u64, n: u64 }
+
+/// Alpha is left out: what is drawn here has none. Each strip of rows gets a chunk of its own, and all of them together are one stream, as every PNG has it.
+pub fn write_png(p: image.Image) -> Vec<u8> needs { std.tasks.Tasks } {
+    let h = p.h.to_u64()
+    // Readers do not like thousands of chunks.
+    let rows = std.num.max<u64>(STRIP / (p.w.to_u64() * 3 + 1), h / 512) + 1
+    let strips = std.tasks.par_map_dynamic([k * rows for k in 0..(h + rows - 1) / rows], 1) { top => strip(p, top, std.num.min<u64>(top + rows, h)) }
+    let out: Vec<u8> = []
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let head: Vec<u8> = []
+    for v in [p.w, p.h] { big(mut head, v) }
+    head.push_bytes([8, 2, 0, 0, 0])
+    out.push_bytes(chunk(b"IHDR", head))
+    out.push_bytes(chunk(b"IDAT", [0x78, 0x01]))
+    let (a, b): (u64, u64) = (1, 0)
+    for s in strips {
+        out.push_bytes(s.chunk)
+        b = (b + (s.sum >> 16) + s.n % 65521 * (a + 65520)) % 65521
+        a = (a + (s.sum & 0xffff) + 65520) % 65521
+    }
+    // A last block with nothing in it, and the sum of all.
+    let end: Vec<u8> = [3, 0]
+    big(mut end, (b << 16 | a).to_u32())
+    out.push_bytes(chunk(b"IDAT", end))
+    out.push_bytes(chunk(b"IEND", []))
+    out
+}
+
+priv fn big(mut out: Vec<u8>, v: u32) { for k in [24u32, 16, 8, 0] { out.push((v >> k & 255).to_u8()) } }
+
+priv fn chunk(name: [u8; 4], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(data.len() + 12)
+    big(mut out, data.len().to_u32())
+    out.push_bytes(name)
+    out.push_bytes(data)
+    let sum = std.hash.crc32(out.view_of()[4..out.len()])
+    big(mut out, sum)
+    out
+}
+
+priv fn strip(p: image.Image, from: u64, to: u64) -> Strip {
+    let (wide, line) = (p.w.to_u64() * 4, p.w.to_u64() * 3 + 1)
+    let raw = Vec.zeroed_u8((to - from) * line)
+    let pixels: [u8] = p.pixels
+    let hint: u8 = 2
+    for y in from..to {
+        let above = if y == 0 { pixels[0..0] } else { pixels[(y - 1) * wide..y * wide] }
+        hint = image.png.filter_row_hint(pixels[y * wide..(y + 1) * wide], above, true, hint, mut raw.slice_mut((y - from) * line, (y - from + 1) * line))
+    }
+    Strip { chunk: chunk(b"IDAT", pack(raw)), sum: std.compress.deflate.adler32(raw).to_u64(), n: raw.len() }
+}

@@ -17,16 +17,10 @@ pub fn canvas(w: u32, h: u32) -> image.Image fails { Oops } {
 }
 
 pub fn fill(mut on: image.Image, r: Rect, color: u32) {
-    let (red, green, blue) = ((color >> 16).to_u8(), (color >> 8).to_u8(), color.to_u8())
-    for y in r.y..std.num.min<u32>(r.y + r.h, on.h) {
-        for x in r.x..std.num.min<u32>(r.x + r.w, on.w) {
-            let at = (y.to_u64() * on.w.to_u64() + x.to_u64()) * 4
-            on.pixels[at] = red
-            on.pixels[at + 1] = green
-            on.pixels[at + 2] = blue
-            on.pixels[at + 3] = 255
-        }
-    }
+    if r.x >= on.w { return }
+    let row: Vec<u8> = []
+    for _ in r.x..std.num.min<u32>(r.x + r.w, on.w) { row.push_bytes([(color >> 16).to_u8(), (color >> 8 & 255).to_u8(), (color & 255).to_u8(), 255]) }
+    for y in r.y..std.num.min<u32>(r.y + r.h, on.h) { on.pixels.copy_from_slice((y.to_u64() * on.w.to_u64() + r.x.to_u64()) * 4, row, 0, row.len()) }
 }
 
 /// A frame just outside of `r`, so that it covers nothing of what it shows.
@@ -59,10 +53,12 @@ pub fn cut(p: image.Image, r: Rect) -> image.Image {
     image.Image { w: r.w, h: r.h, pixels }
 }
 
-/// Larger ones keep hard pixels, as one wants to see these. Smaller ones are averaged.
-pub fn scaled(p: image.Image, w: u32, h: u32) -> image.Image fails { Oops } {
-    let filter: image.Filter = if w >= p.w && h >= p.h { .Nearest } else { .Lanczos }
-    try { image.resample(p, w, h, filter)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Oops { why: "cannot scale ${p.w}x${p.h} to ${w}x$h" } }
+/// `r` of `p` at another size. Larger ones keep hard pixels, as one wants to see these. Smaller ones are averaged, and without the bright and dark rims that sharper filters draw.
+pub fn scaled(p: image.Image, r: Rect, w: u32, h: u32) -> image.Image fails { Oops } {
+    let filter: image.Filter = if w >= r.w && h >= r.h { .Nearest } else { .Hamming }
+    try { if r.w == p.w && r.h == p.h { image.resample(p, w, h, filter)? } else { image.resample(cut(p, r), w, h, filter)? } } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Oops { why: "cannot scale ${r.w}x${r.h} to ${w}x$h" },
+    }
 }
 
 /// The numbers of `f` in `r` as a picture of `w` by `h`. If several of them share a pixel the largest one shows, so that a single wrong pixel in 4K can still be seen.
@@ -70,6 +66,7 @@ pub fn heat(f: Field, r: Rect, w: u32, h: u32) -> image.Image fails { Oops } {
     let out = canvas(w, h)?
     let ends = [r.x + (((x + 1).to_u64() * r.w.to_u64() + w.to_u64() - 1) / w.to_u64()).to_u32() for x in 0..w]
     let starts = [r.x + (x.to_u64() * r.w.to_u64() / w.to_u64()).to_u32() for x in 0..w]
+    let colors = [glow(v.to_u8()) for v in 0..256u64]
     let row: Vec<u8> = Vec.zeroed_u8(f.w.to_u64())
     for y in 0..h {
         let y0 = r.y + (y.to_u64() * r.h.to_u64() / h.to_u64()).to_u32()
@@ -79,7 +76,7 @@ pub fn heat(f: Field, r: Rect, w: u32, h: u32) -> image.Image fails { Oops } {
             let v: u8 = 0
             for k in starts[x]..ends[x] { if row[k] > v { v = row[k] } }
             let at = (y.to_u64() * w.to_u64() + x) * 4
-            let color = glow(v)
+            let color = colors[v]
             out.pixels[at] = (color >> 16).to_u8()
             out.pixels[at + 1] = (color >> 8).to_u8()
             out.pixels[at + 2] = color.to_u8()
@@ -132,6 +129,17 @@ priv fn blend(a: u32, b: u32, part: u32, whole: u32) -> u32 {
 
 /// One picture of a sheet and what is written over it.
 pub struct Cell { picture: image.Image, label: str }
+
+/// What is to be seen in a cell: `r` of the picture `of`, or of the field if `of` is one more than there are pictures, at `w` by `h`.
+pub struct Shot { of: u64, r: Rect, w: u32, h: u32, label: str }
+
+/// Draws all of them at once.
+pub fn draw(shots: Vec<Shot>, pictures: Vec<image.Image>, f: Field) -> Vec<Cell> needs { std.tasks.Tasks } fails { Oops } {
+    let drawn = std.tasks.par_map_dynamic(shots, 1) { s => try { if s.of < pictures.len() { scaled(pictures[s.of], s.r, s.w, s.h)? } else { heat(f, s.r, s.w, s.h)? } } }
+    let cells: Vec<Cell> = []
+    for p in move drawn { cells.push(Cell { picture: p?, label: shots[cells.len()].label.clone() }) }
+    cells
+}
 
 const GAP: u32 = 6
 

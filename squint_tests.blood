@@ -136,3 +136,68 @@ test "numbers are said also when the picture cannot be written" {
         assert std.sys.Stdio.Capture.stdout_text()?.contains("over 8: 384")
     }
 }
+
+test "a frame may hang over every edge" {
+    try {
+        let p = canvas(40, 30)?
+        for r in [Rect { x: 0, y: 0, w: 40, h: 30 }, Rect { x: 38, y: 28, w: 2, h: 2 }, Rect { x: 0, y: 29, w: 1, h: 1 }] { frame(mut p, r, MARK) }
+        assert p.pixels.len() == 40 * 30 * 4
+        assert p.pixels[(27 * 40 + 37) * 4] == 0x22
+        assert p.pixels[(10 * 40 + 20) * 4] == 0x18
+    } catch { Oops { why } => { dbg(why); assert false } }
+}
+
+test "what is packed can be read again, also when it is empty, all the same, or has the deepest tree of codes there is" {
+    let all: Vec<Vec<u8>> = [[], [7], Vec.filled(70_000, 0u8), [(k * k / 7 % 251).to_u8() for k in 0..5000u64]]
+    // Numbers as often as Fibonacci's need the longest codes. Three of the same number of times need a tree whose leaves run out first.
+    let (deep, a, b): (Vec<u8>, u64, u64) = ([], 1, 1)
+    for v in 0..22u8 {
+        for _ in 0..a { deep.push(v) }
+        let next = a + b
+        a = b
+        b = next
+    }
+    all.push(deep)
+    all.push([1, 2, 3])
+    // The same again from as far away as it can point, and from one byte further.
+    for gap in [32_768u64, 32_769] {
+        let d: Vec<u8> = []
+        let v: u32 = 1
+        for _ in 0..gap {
+            v = v.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+            d.push((v >> 24).to_u8())
+        }
+        for k in 0..600u64 { d.push(d[k]) }
+        all.push(d)
+    }
+    for d in all {
+        let packed = pack(d)
+        packed.push_bytes([3, 0])
+        let wrong: Vec<u8> = [9, 9, 9]
+        let again = std.compress.deflate.inflate_raw(packed, d.len() + 1) catch { _ => wrong }
+        assert again == d
+    }
+}
+
+test "a PNG of many strips has the same pixels when it is read" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(1u32, 1u32), (3, 700), (1500, 301)] {
+            let p = gray(w, h) { x, y => ((x * 7 + y * y) % 253).to_u8() }
+            let again = image.decode(write_png(p), image.Caps {}) catch { _ => image.Image { w: 0, h: 0, pixels: [] } }
+            assert again.w == w && again.h == h
+            assert again.pixels == p.pixels
+        }
+    }
+}
+
+test "averages are the same however wide the picture is" {
+    provide { std.tasks.PoolTasks } {
+        for w in [1u32, 7, 8, 9, 31, 64] {
+            let t = Tone.of(gray(w, 70) { x, _ => if x == 0 { 0 } else if x == 1 { 255 } else { 100 } })
+            assert t.black == 70
+            assert t.blown == (if w > 1 { 70 } else { 0 })
+            let sum: u64 = if w == 1 { 0 } else { 255 + (w.to_u64() - 2) * 100 }
+            assert t.red == sum.to_f64() / w.to_f64() && t.blue == t.red && t.mean == t.red
+        }
+    }
+}

@@ -110,7 +110,7 @@ priv fn apart_from_each_other(places: Vec<Place>, w: u32, h: u32, wide: u32, hig
 }
 
 /// The whole picture with its places framed and numbered.
-priv fn overview(move p: image.Image, found: Found, w: u32, h: u32) -> image.Image {
+priv fn overview(mut p: image.Image, found: Found, w: u32, h: u32) {
     let (sx, sy) = (p.w.to_f64() / w.to_f64(), p.h.to_f64() / h.to_f64())
     for k in 0..std.num.min<u64>(SHOWN, found.places.len()) {
         let r = found.places[k].at
@@ -119,7 +119,6 @@ priv fn overview(move p: image.Image, found: Found, w: u32, h: u32) -> image.Ima
         let up = here.y.saturating_sub(18)
         write(mut p, "${k + 1}", here.x, up, MARK)
     }
-    p
 }
 
 priv fn diff(a: Ask, mut said: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
@@ -136,30 +135,30 @@ priv fn diff(a: Ask, mut said: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } 
         return 0
     }
     say(mut said, "changed ${found.over(0)} px (${percent(found.over(0), all)}), over $limit: ${found.over(l)} (${percent(found.over(l), all)}), over ${l * 3}: ${found.over(l * 3)}, most ${found.most()}, mean ${round(found.mean(), 3)}")
-    let old = Tone.of(s.pictures[0], brightness(s.pictures[0]).look(255))
-    let new = Tone.of(s.pictures[1], brightness(s.pictures[1]).look(255))
+    let old = Tone.of(s.pictures[0])
+    let new = Tone.of(s.pictures[1])
     say(mut said, "brightness ${round(old.mean, 2)} -> ${round(new.mean, 2)}, red ${round(old.red, 1)} -> ${round(new.red, 1)}, green ${round(old.green, 1)} -> ${round(new.green, 1)}, blue ${round(old.blue, 1)} -> ${round(new.blue, 1)}")
     say_places(mut said, found, limit, s.x, s.y)
     if !a.out.is_empty() {
         let wide = (a.width - 4 * GAP) / 3
         let (w, h) = (f.w, f.h)
         let (ow, oh) = fit(w, h, wide, wide)
-        let whole = Rect { x: 0, y: 0, w, h }
-        let cells: Vec<Cell> = []
-        for k in 0..2u64 { cells.push(Cell { picture: overview(scaled(s.pictures[k], ow, oh)?, found, w, h), label: s.names[k].clone() }) }
-        cells.push(Cell { picture: overview(heat(f, whole, ow, oh)?, found, w, h), label: "difference: blue 8 red 24 yellow 64" })
+        let shots: Vec<Shot> = []
+        let labels = [s.names[0].clone(), s.names[1].clone(), "difference: blue 8 red 24 yellow 64"]
+        for of in 0..3u64 { shots.push(Shot { of, r: Rect { x: 0, y: 0, w, h }, w: ow, h: oh, label: labels[of].clone() }) }
         for k in apart_from_each_other(found.places, w, h, wide, wide * 9 / 16) {
             let (r, zoom) = closeup(found.places[k], w, h, wide, wide * 9 / 16)
             let place = Rect { x: r.x + s.x, y: r.y + s.y, w: r.w, h: r.h }
-            for one in s.pictures { cells.push(Cell { picture: scaled(cut(one, r), r.w * zoom, r.h * zoom)?, label: "${k + 1}: ${place.text()} x$zoom" }) }
-            cells.push(Cell { picture: heat(f, r, r.w * zoom, r.h * zoom)?, label: "difference" })
+            for of in 0..3u64 { shots.push(Shot { of, r, w: r.w * zoom, h: r.h * zoom, label: if of == 2 { "difference" } else { "${k + 1}: ${place.text()} x$zoom" } }) }
         }
+        let cells = draw(shots, s.pictures, f)?
+        for k in 0..3u64 { overview(mut cells[k].picture, found, w, h) }
         deliver(mut said, sheet(cells, 3)?, a.out)?
     }
     if a.allow is .Some(most) && found.over(l).to_f64() * 100.0 > most * all.to_f64() { 1 } else { 0 }
 }
 
-priv fn deliver(mut said: str, p: image.Image, name: str) needs { std.sys.Fs } fails { Oops } {
+priv fn deliver(mut said: str, p: image.Image, name: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
     save(p, name)?
     say(mut said, "picture: $name, ${p.w}x${p.h}")
 }
@@ -170,23 +169,24 @@ priv fn flicker(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fai
     let limit = a.over ?? 8
     let l = limit.to_u32()
     let names = short(a.names)
+    // Only the brightness is kept, as a hundred pictures in 4K would fill the memory.
+    let shots = std.tasks.par_map_dynamic(a.names, 1) { name => try {
+        let p = read(name)?
+        let part = if a.at.is_empty() { Rect { x: 0, y: 0, w: p.w, h: p.h } } else { a.at[0].of(p.w, p.h)? }
+        (p.w, p.h, part, if a.at.is_empty() { brightness(p) } else { brightness(cut(p, part)) })
+    } }
+    let (full_w, full_h, part): (u32, u32, Rect) = (0, 0, Rect { x: 0, y: 0, w: 0, h: 0 })
     let frames: Vec<Field> = []
-    let (full_w, full_h): (u32, u32) = (0, 0)
-    // Some at a time and only their brightness is kept, as a hundred pictures in 4K would fill the memory.
-    let from: u64 = 0
-    while from < a.names.len() {
-        let some = open(a.names.slice(from, std.num.min<u64>(from + 8, a.names.len())))?
-        for p in some {
-            if frames.is_empty() {
-                full_w = p.w
-                full_h = p.h
-            }
-            if p.w != full_w || p.h != full_h { fail Oops { why: "`${names[0]}` is ${full_w}x$full_h but `${names[frames.len()]}` is ${p.w}x${p.h}" } }
-            if a.at.is_empty() { frames.push(brightness(p)) } else { frames.push(brightness(cut(p, a.at[0].of(p.w, p.h)?))) }
+    for one in move shots {
+        let (w, h, of_it, light) = one?
+        if frames.is_empty() {
+            full_w = w
+            full_h = h
+            part = of_it
         }
-        from += 8
+        if w != full_w || h != full_h { fail Oops { why: "`${names[0]}` is ${full_w}x$full_h but `${names[frames.len()]}` is ${w}x$h" } }
+        frames.push(light)
     }
-    let part = if a.at.is_empty() { Rect { x: 0, y: 0, w: full_w, h: full_h } } else { a.at[0].of(full_w, full_h)? }
     let what = if a.at.is_empty() { "${full_w}x$full_h" } else { "${part.text()} of ${full_w}x$full_h" }
     let m = motion(frames, limit)
     let found = m.field.look(limit)
@@ -206,27 +206,35 @@ priv fn flicker(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fai
     say_places(mut said, found, limit, part.x, part.y)
     if a.out.is_empty() { return }
     let (w, h) = (m.field.w, m.field.h)
-    let cells: Vec<Cell> = []
+    let whole = Rect { x: 0, y: 0, w, h }
     let wide = (a.width - 5 * GAP) / 4
     if found.places.is_empty() {
         let (ow, oh) = fit(w, h, wide * 2, wide * 2)
-        cells.push(Cell { picture: heat(m.field, Rect { x: 0, y: 0, w, h }, ow, oh)?, label: "to and fro" })
-        deliver(mut said, sheet(cells, 1)?, a.out)?
+        deliver(mut said, sheet([Cell { picture: heat(m.field, whole, ow, oh)?, label: "to and fro" }], 1)?, a.out)?
         return
     }
-    for k in apart_from_each_other(found.places, w, h, wide, wide * 3 / 4) {
-        let (r, zoom) = closeup(found.places[k], w, h, wide, wide * 3 / 4)
-        let t = worst_moment(frames, r)
-        let three = open(a.names.slice(t - 1, t + 2))?
+    let close = apart_from_each_other(found.places, w, h, wide, wide * 3 / 4)
+    let views = [closeup(found.places[k], w, h, wide, wide * 3 / 4) for k in close]
+    let moments = [worst_moment(frames, v.0) for v in views]
+    // Each picture that is to be seen is read once, however many places it shows.
+    let needed: Set<u64> = Set.new()
+    let _ = needed.insert(worst)
+    for t in moments { for i in t - 1..t + 2 { let _ = needed.insert(i) } }
+    let shown = open([a.names[i].clone() for i in needed.items_view()])?
+    let nth: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..needed.len() { nth[needed.items_view()[i]] = i }
+    let shots: Vec<Shot> = []
+    for c in 0..close.len() {
+        let (k, (r, zoom), t) = (close[c], views[c], moments[c])
         let there = Rect { x: r.x + part.x, y: r.y + part.y, w: r.w, h: r.h }
-        for i in 0..3u64 { cells.push(Cell { picture: scaled(cut(three[i], there), r.w * zoom, r.h * zoom)?, label: "${k + 1}: ${names[t - 1 + i]}" }) }
-        cells.push(Cell { picture: heat(m.field, r, r.w * zoom, r.h * zoom)?, label: "to and fro x$zoom" })
+        for i in t - 1..t + 2 { shots.push(Shot { of: nth[i], r: there, w: r.w * zoom, h: r.h * zoom, label: "${k + 1}: ${names[i]}" }) }
+        shots.push(Shot { of: shown.len(), r, w: r.w * zoom, h: r.h * zoom, label: "to and fro x$zoom" })
     }
     // Above, the whole picture and where in it.
     let (ow, oh) = fit(w, h, wide * 2 + GAP, wide * 2)
-    let whole = cut(open([a.names[worst].clone()])?[0], part)
-    let top: Vec<Cell> = [Cell { picture: overview(scaled(whole, ow, oh)?, found, w, h), label: names[worst].clone() }, Cell { picture: overview(heat(m.field, Rect { x: 0, y: 0, w, h }, ow, oh)?, found, w, h), label: "to and fro, worst of all: blue 8 red 24 yellow 64" }]
-    deliver(mut said, stacked(sheet(top, 2)?, sheet(cells, 4)?)?, a.out)?
+    let top = draw([Shot { of: nth[worst], r: part, w: ow, h: oh, label: names[worst].clone() }, Shot { of: shown.len(), r: whole, w: ow, h: oh, label: "to and fro, worst of all: blue 8 red 24 yellow 64" }], shown, m.field)?
+    for k in 0..2u64 { overview(mut top[k].picture, found, w, h) }
+    deliver(mut said, stacked(sheet(top, 2)?, sheet(draw(shots, shown, m.field)?, 4)?)?, a.out)?
 }
 
 priv fn stacked(a: image.Image, b: image.Image) -> image.Image fails { Oops } {
@@ -240,7 +248,7 @@ priv fn find_spots(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } 
     if a.names.is_empty() { fail Oops { why: "spots takes one picture or more" } }
     let s = same(a)?
     let limit = a.over ?? 48
-    let cells: Vec<Cell> = []
+    let shots: Vec<Shot> = []
     let wide = (a.width - 5 * GAP) / 4
     for k in 0..s.pictures.len() {
         let f = brightness(s.pictures[k])
@@ -262,29 +270,43 @@ priv fn find_spots(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } 
                 let one = found[i]
                 let r = Rect { x: one.x, y: one.y, w: 1, h: 1 }
                 let (r, zoom) = closeup(Place { at: Rect { x: one.x.saturating_sub(20), y: one.y.saturating_sub(15), w: 40, h: 30 }, n: 1, sum: 1, hot_x: r.x, hot_y: r.y }, f.w, f.h, wide, wide * 3 / 4)
-                cells.push(Cell { picture: scaled(cut(s.pictures[k], r), r.w * zoom, r.h * zoom)?, label: "${s.names[k]} ${one.x + s.x},${one.y + s.y} x$zoom" })
+                shots.push(Shot { of: k, r, w: r.w * zoom, h: r.h * zoom, label: "${s.names[k]} ${one.x + s.x},${one.y + s.y} x$zoom" })
             }
         }
     }
     if !a.out.is_empty() {
-        if cells.is_empty() { say(mut said, "no picture, as there is nothing to show") } else { deliver(mut said, sheet(cells, 4)?, a.out)? }
+        if shots.is_empty() { say(mut said, "no picture, as there is nothing to show") } else { deliver(mut said, sheet(draw(shots, s.pictures, Field { w: 0, h: 0, at: [] })?, 4)?, a.out)? }
     }
 }
 
 /// Averages of a picture. Brightness is what Pillow's `convert("L")` gives.
 pub struct Tone { mean: f64, spread: f64, p1: u32, p50: u32, p99: u32, red: f64, green: f64, blue: f64, black: u64, blown: u64 }
 
-pub fn Tone.of(p: image.Image, found: Found) -> Tone {
-    let all = found.total()
+pub fn Tone.of(p: image.Image) -> Tone needs { std.tasks.Tasks } {
+    let row = p.w.to_u64() * 4
+    let pixels: [u8] = p.pixels
+    let parts = std.tasks.par_map(bands(p.h)) { r => sums_of(pixels[r.y.to_u64() * row..(r.y + r.h).to_u64() * row]) }
+    let found = Found { counts: [0u64; 256], places: [] }
+    let sums = [0u64; 5]
+    for one in parts {
+        for v in 0..256u64 { found.counts[v] = found.counts[v] + one.0[v] }
+        for k in 0..5u64 { sums[k] = sums[k] + one.1[k] }
+    }
     let mean = found.mean()
     let square = 0.0f64
     for v in 0..256u64 {
         let d = v.to_f64() - mean
         square += d * d * found.counts[v].to_f64()
     }
-    let sums = channel_sums(p.pixels)
-    let n = std.num.max<u64>(all, 1).to_f64()
+    let n = std.num.max<u64>(found.total(), 1).to_f64()
     Tone { mean, spread: std.f64.sqrt(square / n), p1: found.part(0.01), p50: found.part(0.5), p99: found.part(0.99), red: sums[0].to_f64() / n, green: sums[1].to_f64() / n, blue: sums[2].to_f64() / n, black: sums[3], blown: sums[4] }
+}
+
+/// How many of these pixels have each brightness, and what `channel_sums` says.
+priv fn sums_of(p: [u8]) -> ([u64; 256], [u64; 5]) {
+    let light = Vec.zeroed_u8(p.len() / 4)
+    brighten(p, mut light)
+    (histogram(light), channel_sums(p))
 }
 
 /// The smallest number that so large a share of all pixels do not exceed.
@@ -301,18 +323,28 @@ pub fn Found.part(f: Found, share: f64) -> u32 {
 /// Red, green and blue added up, how many pixels are black, and how many have a channel at 255.
 @overflow(wrap)
 priv fn channel_sums(p: [u8]) -> [u64; 5] {
-    let (r, g, b, black, blown): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let (none, full) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat(255))
+    let (r, g, b) = (none, none, none)
+    let (black, blown): (u32, u32) = (0, 0)
     let i: u64 = 0
-    while i + 4 <= p.len() {
-        let (x, y, z) = (p[i], p[i + 1], p[i + 2])
-        r += x.to_u64()
-        g += y.to_u64()
-        b += z.to_u64()
-        if x | y | z == 0 { black += 1 }
-        if x == 255 || y == 255 || z == 255 { blown += 1 }
-        i += 4
+    // 32 bits hold 8 million pixels at 255, and a band has far fewer.
+    while i < p.len() {
+        let v = if i + 32 <= p.len() { std.simd.i32x8.load(p, i) } else {
+            // Pixels that are not there count as black here, and are taken off again.
+            let rest = [0u8; 32]
+            for k in i..p.len() { rest[k - i] = p[k] }
+            black -= (8 - (p.len() - i) / 4).to_u32()
+            std.simd.i32x8.load(rest, 0)
+        }
+        let (x, y, z) = (v & full, (v >> std.simd.i32x8.splat(8)) & full, (v >> std.simd.i32x8.splat(16)) & full)
+        r = r + x
+        g = g + y
+        b = b + z
+        black += ((x | y | z) == none).bitmask().popcount()
+        blown += ((x == full) | (y == full) | (z == full)).bitmask().popcount()
+        i += 32
     }
-    [r, g, b, black, blown]
+    [r.reduce_add().to_u64(), g.reduce_add().to_u64(), b.reduce_add().to_u64(), black.to_u64(), blown.to_u64()]
 }
 
 priv fn stats(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
@@ -342,9 +374,8 @@ priv fn stats(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks } fails
 }
 
 priv fn tone_row(p: image.Image, name: str) -> Vec<str> needs { std.tasks.Tasks } {
-    let found = brightness(p).look(255)
-    let t = Tone.of(p, found)
-    let all = found.total()
+    let t = Tone.of(p)
+    let all = p.w.to_u64() * p.h.to_u64()
     [name.clone(), round(t.mean, 2), round(t.spread, 2), "${t.p1}", "${t.p50}", "${t.p99}", round(t.red, 1), round(t.green, 1), round(t.blue, 1), percent(t.black, all), percent(t.blown, all)]
 }
 
@@ -383,35 +414,28 @@ priv fn side_by_side(a: Ask, mut said: str) needs { std.sys.Fs, std.tasks.Tasks 
     let pictures = open(a.names)?
     let names = short(a.names)
     let n = pictures.len()
-    let parts: Vec<image.Image> = []
-    let labels: Vec<str> = []
-    if a.at.is_empty() {
-        for p in move pictures { parts.push(p) }
-        labels = names
-    } else {
-        for part in a.at {
-            for k in 0..n {
-                let r = part.of(pictures[k].w, pictures[k].h)?
-                parts.push(cut(pictures[k], r))
-                labels.push("${names[k]} ${r.text()}")
-            }
+    let shots: Vec<Shot> = []
+    let parts: Vec<Region> = if a.at.is_empty() { [Region { x: 0.0, y: 0.0, w: 1.0, h: 1.0, parts: true }] } else { a.at.clone() }
+    for part in parts {
+        for of in 0..n {
+            let r = part.of(pictures[of].w, pictures[of].h)?
+            shots.push(Shot { of, r, w: r.w, h: r.h, label: if a.at.is_empty() { names[of].clone() } else { "${names[of]} ${r.text()}" } })
         }
     }
-    let cols = if a.cols > 0 { a.cols } else if a.at.len() > 1 || (a.at.len() == 1 && n <= 6) { n } else { columns(parts, a.width) }
+    let cols = if a.cols > 0 { a.cols } else if a.at.len() > 1 || (a.at.len() == 1 && n <= 6) { n } else { columns(shots, a.width) }
     let wide = (a.width - GAP) / cols.to_u32() - GAP
-    let cells: Vec<Cell> = []
-    for k in 0..parts.len() {
-        let (w, h) = (parts[k].w, parts[k].h)
-        let (ow, oh) = if a.zoom > 0 { (w * a.zoom, h * a.zoom) } else { fit(w, h, wide, a.width) }
-        let times = ow / w
-        let label = if times > 1 { "${labels[k]} x$times" } else { labels[k].clone() }
-        cells.push(Cell { picture: scaled(parts[k], ow, oh)?, label })
+    for k in 0..shots.len() {
+        let r = shots[k].r
+        let (w, h) = if a.zoom > 0 { (r.w * a.zoom, r.h * a.zoom) } else { fit(r.w, r.h, wide, a.width) }
+        shots[k].w = w
+        shots[k].h = h
+        if w / r.w > 1 { shots[k].label.push(" x${w / r.w}") }
     }
-    deliver(mut said, sheet(cells, std.num.min<u64>(cols, cells.len()))?, a.out)?
+    deliver(mut said, sheet(draw(shots, pictures, Field { w: 0, h: 0, at: [] })?, std.num.min<u64>(cols, shots.len()))?, a.out)?
 }
 
 /// As many columns as make the pictures largest on a sheet that is not higher than wide.
-priv fn columns(parts: Vec<image.Image>, width: u32) -> u64 {
+priv fn columns(parts: Vec<Shot>, width: u32) -> u64 {
     let (best, most): (u64, u64) = (1, 0)
     for cols in 1..=std.num.min<u64>(parts.len(), 12) {
         let wide = width / cols.to_u32()

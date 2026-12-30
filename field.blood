@@ -88,38 +88,53 @@ priv fn count(rows: [u8], w: u32, top: u32, limit: u8) -> Part {
     let wide = w.to_u64()
     let high = rows.len() / wide
     let tiles: Vec<Tile> = [Tile {} for _ in 0..across * tiles_in(high)]
-    let counts = [0u64; 256]
+    // Four of each, as one that is counted again at once would have to wait for itself.
+    let four = [0u32; 1024]
+    let limits = std.simd.u8x16.splat(limit)
     for y in 0..high {
         let row = rows[y * wide..(y + 1) * wide]
         let first = y / TILE.to_u64() * across
-        let x: u64 = 0
-        while x < wide {
-            if x + 32 <= wide && (std.simd.u8x32.load(row, x) == 0u8).all() {
-                counts[0] = counts[0] + 32
-                x += 32
+        for k in 0..across {
+            let x = k * TILE.to_u64()
+            let n = std.num.min<u64>(TILE.to_u64(), wide - x)
+            let v = if n == TILE.to_u64() { std.simd.u8x16.load(row, x) } else { part_of(row[x..wide]) }
+            if (v == 0u8).all() {
+                four[0] = four[0] + n.to_u32()
                 continue
             }
-            let end = std.num.min<u64>(x + 32, wide)
-            while x < end {
-                let v = row[x]
-                counts[v] = counts[v] + 1
-                if v > limit {
-                    let k = first + x / TILE.to_u64()
-                    let t = tiles[k]
-                    let (px, py) = (x.to_u32(), top + y.to_u32())
-                    t.n += 1
-                    t.sum += v.to_u32()
-                    if px < t.x0 { t.x0 = px }
-                    if py < t.y0 { t.y0 = py }
-                    if px > t.x1 { t.x1 = px }
-                    if py > t.y1 { t.y1 = py }
-                    tiles[k] = t
-                }
-                x += 1
-            }
+            let lanes = v.to_array()
+            for i in 0..n { let at = (i & 3) * 256 + lanes[i].to_u64(); four[at] = four[at] + 1 }
+            let over = v > limits
+            let mask = over.bitmask()
+            if mask == 0 { continue }
+            let t = tiles[first + k]
+            t.n += mask.popcount()
+            t.sum += std.simd.u8x16.usdot(std.simd.i32x4.splat(0), std.simd.u8x16.select(over, v, std.simd.u8x16.splat(0)), std.simd.i8x16.splat(1)).reduce_add().to_u32()
+            t.x0 = std.num.min<u32>(t.x0, x.to_u32() + mask.trailing_zeros())
+            t.x1 = std.num.max<u32>(t.x1, x.to_u32() + 31 - mask.leading_zeros())
+            t.y0 = std.num.min<u32>(t.y0, top + y.to_u32())
+            t.y1 = top + y.to_u32()
+            tiles[first + k] = t
         }
     }
+    let counts = [0u64; 256]
+    for v in 0..1024u64 { counts[v & 255] = counts[v & 255] + four[v].to_u64() }
     Part { counts, tiles }
+}
+
+/// How many there are of each number. Four of each are counted, as one that comes again at once would have to wait for itself.
+pub fn histogram(all: [u8]) -> [u64; 256] {
+    let four = [0u32; 1024]
+    for i in 0..all.len() { let at = (i & 3) * 256 + all[i].to_u64(); four[at] = four[at] + 1 }
+    let counts = [0u64; 256]
+    for v in 0..1024u64 { counts[v & 255] = counts[v & 255] + four[v].to_u64() }
+    counts
+}
+
+priv fn part_of(row: [u8]) -> simd<u8, 16> {
+    let lanes = [0u8; 16]
+    for i in 0..row.len() { lanes[i] = row[i] }
+    std.simd.u8x16.from_array(lanes)
 }
 
 /// Neighbouring tiles become one place, also over a corner. If something is over the limit in at least half of all tiles, as with noise, only those with twice as

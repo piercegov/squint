@@ -1,0 +1,201 @@
+/// Packs bytes the way PNG wants them (deflate, RFC 1951), one block at a time, so that many can be packed at once and put behind each other.
+namespace squint
+
+/// Where the next bits go. Fewer than 8 wait in `bits` until they fill a byte.
+@derive(Copy)
+priv struct Pen { at: u64 = 0, bits: u64 = 0, used: u64 = 0 }
+
+/// Up to 56 bits at once.
+@inline(always)
+@overflow(wrap)
+priv fn put(mut p: Pen, mut out: [u8], bits: u64, n: u64) {
+    p.bits = p.bits | (bits << p.used)
+    p.used += n
+    std.bytes.store_u64_le_slice(mut out, p.at, p.bits)
+    p.at += p.used >> 3
+    p.bits = p.bits >> (p.used & 56)
+    p.used = p.used & 7
+}
+
+/// A code for each symbol, more often used ones shorter: its bits, and how many there are.
+priv struct Code { bits: Vec<u64>, len: Vec<u64> }
+
+/// At least two symbols get a code, as some readers want it, and none more than `most` bits.
+priv fn Code.of(counts: Vec<u32>, most: u64) -> Code {
+    let used: Vec<(u32, u64)> = []
+    for s in 0..counts.len() { if counts[s] > 0 || s < 2 { used.push((std.num.max<u32>(counts[s], 1), s)) } }
+    used.sort()
+    let n = used.len()
+    // Huffman's tree. The leaves are sorted and the inner nodes come out sorted, so the two smallest are always at one of two places.
+    let weight: Vec<u32> = [u.0 for u in used]
+    let parent: Vec<u64> = Vec.filled(2 * n - 1, 0u64)
+    let (leaf, inner): (u64, u64) = (0, n)
+    for made in n..2 * n - 1 {
+        let sum: u32 = 0
+        for _ in 0..2u64 {
+            let is_leaf = leaf < n && (inner == made || weight[leaf] <= weight[inner])
+            let k = if is_leaf { leaf } else { inner }
+            if is_leaf { leaf += 1 } else { inner += 1 }
+            sum += weight[k]
+            parent[k] = made
+        }
+        weight.push(sum)
+    }
+    let depth: Vec<u64> = Vec.filled(2 * n - 1, 0u64)
+    let many: Vec<u64> = Vec.filled(most + 1, 0u64)
+    for up in 1..2 * n - 1 {
+        let k = 2 * n - 2 - up
+        depth[k] = depth[parent[k]] + 1
+        if k < n {
+            let d = std.num.min<u64>(depth[k], most)
+            many[d] = many[d] + 1
+        }
+    }
+    // Codes that were cut to `most` bits take more room than there is. Others get longer until it fits.
+    let room: u64 = 0
+    for d in 1..=most { room += many[d] << (most - d) }
+    while room > 1 << most {
+        let d = most - 1
+        while many[d] == 0 { d -= 1 }
+        many[d] = many[d] - 1
+        many[d + 1] = many[d + 1] + 2
+        many[most] = many[most] - 1
+        room -= 1
+    }
+    let len: Vec<u64> = Vec.filled(counts.len(), 0u64)
+    let k: u64 = 0
+    for back in 0..most { for _ in 0..many[most - back] { len[used[k].1] = most - back; k += 1 } }
+    let bits: Vec<u64> = Vec.filled(counts.len(), 0u64)
+    let next: u64 = 0
+    for d in 1..=most {
+        next = next << 1
+        for s in 0..len.len() { if len[s] == d { bits[s] = next.reverse_bits() >> (64 - d); next += 1 } }
+    }
+    Code { bits, len }
+}
+
+/// The symbol of a length, how many bits follow it, and which. Each power of two is split in four symbols, for distances in two.
+@inline
+priv fn length_symbol(len: u64) -> (u64, u64, u64) {
+    let v = len - 3
+    if len == 258 { return (285, 0, 0) }
+    if v < 8 { return (257 + v, 0, 0) }
+    let extra = 61 - v.leading_zeros()
+    (257 + extra * 4 + (v >> extra), extra, v & ((1 << extra) - 1))
+}
+
+@inline
+priv fn distance_symbol(distance: u64) -> (u64, u64, u64) {
+    let v = distance - 1
+    if v < 4 { return (v, 0, 0) }
+    let extra = 62 - v.leading_zeros()
+    (extra * 2 + (v >> extra), extra, v & ((1 << extra) - 1))
+}
+
+/// `len` bytes that were there already `distance` bytes before, after `plain` ones that were not.
+@derive(Copy)
+priv struct Again { plain: u32, len: u32, distance: u32 }
+
+const SEEN: u64 = 15
+
+/// The repeats in `d`, found at the last place where the same four bytes were.
+@overflow(wrap)
+priv fn repeats(d: [u8]) -> Vec<Again> {
+    let out: Vec<Again> = []
+    let seen: Vec<u32> = Vec.filled(1 << SEEN, 0u32)
+    let (i, from): (u64, u64) = (0, 0)
+    while i + 12 <= d.len() {
+        let word = std.bytes.load_u32_le(d, i)
+        let slot = (word.wrapping_mul(0x9e37_79b1u32) >> (32 - SEEN.to_u32())).to_u64()
+        let before = seen[slot].to_u64()
+        seen[slot] = (i + 1).to_u32()
+        if before > 0 && i + 1 - before <= 32768 {
+            let k = before - 1
+            if std.bytes.load_u32_le(d, k) == word {
+                let len: u64 = 4
+                let most = std.num.min<u64>(258, d.len() - i)
+                while len + 8 <= most {
+                    let other = std.bytes.load_u64_le(d, i + len) ^ std.bytes.load_u64_le(d, k + len)
+                    if other != 0 { len += other.trailing_zeros() >> 3; break }
+                    len += 8
+                }
+                while len < most && d[i + len] == d[k + len] { len += 1 }
+                // A few bytes alone cost less than a pair that points far back.
+                if len >= 8 || i - k < 16 || (len >= 6 && i - k < 4096) {
+                    out.push(Again { plain: (i - from).to_u32(), len: len.to_u32(), distance: (i - k).to_u32() })
+                    i += len
+                    from = i
+                    continue
+                }
+            }
+        }
+        // Where nothing was there before, as in noise, it looks at fewer and fewer places.
+        i += 1 + ((i - from) >> 6)
+    }
+    out.push(Again { plain: (d.len() - from).to_u32(), len: 0, distance: 0 })
+    out
+}
+
+/// The order in which the lengths of the codes for lengths are written.
+const ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// `d` as a block of its own, followed by an empty one that ends on a whole byte.
+@overflow(wrap)
+pub fn pack(d: [u8]) -> Vec<u8> {
+    let all = repeats(d)
+    let letters: Vec<u32> = Vec.filled(286, 0u32)
+    let far: Vec<u32> = Vec.filled(30, 0u32)
+    letters[256] = 1
+    let i: u64 = 0
+    for r in all {
+        for k in i..i + r.plain.to_u64() { letters[d[k]] = letters[d[k]] + 1 }
+        i += (r.plain + r.len).to_u64()
+        if r.len > 0 {
+            let (a, b) = (length_symbol(r.len.to_u64()).0, distance_symbol(r.distance.to_u64()).0)
+            letters[a] = letters[a] + 1
+            far[b] = far[b] + 1
+        }
+    }
+    let (letter, place) = (Code.of(letters, 14), Code.of(far, 14))
+    let words: Vec<u64> = [letter.bits[k] | (letter.len[k] << 32) for k in 0..256u64]
+    let packed = Vec.zeroed_u8(d.len() * 2 + 1024)
+    let out = packed.view_of_mut()
+    let pen = Pen {}
+    put(mut pen, mut out, 0b100 | (29 << 3) | (29 << 8) | (15 << 13), 17)
+    let kinds: Vec<u32> = Vec.filled(19, 0u32)
+    for l in letter.len { kinds[l] = kinds[l] + 1 }
+    for l in place.len { kinds[l] = kinds[l] + 1 }
+    let kind = Code.of(kinds, 7)
+    for k in ORDER { put(mut pen, mut out, kind.len[k], 3) }
+    for l in letter.len { put(mut pen, mut out, kind.bits[l], kind.len[l]) }
+    for l in place.len { put(mut pen, mut out, kind.bits[l], kind.len[l]) }
+    i = 0
+    for r in all {
+        let end = i + r.plain.to_u64()
+        while i + 4 <= end {
+            let (a, b, c, e) = (words[d[i]], words[d[i + 1]], words[d[i + 2]], words[d[i + 3]])
+            let (na, nb, nc) = (a >> 32, b >> 32, c >> 32)
+            let low: u64 = 0xffff
+            put(mut pen, mut out, (a & low) | ((b & low) << na) | ((c & low) << (na + nb)) | ((e & low) << (na + nb + nc)), na + nb + nc + (e >> 32))
+            i += 4
+        }
+        while i < end {
+            put(mut pen, mut out, words[d[i]] & 0xffff, words[d[i]] >> 32)
+            i += 1
+        }
+        if r.len > 0 {
+            let (a, an, av) = length_symbol(r.len.to_u64())
+            let (b, bn, bv) = distance_symbol(r.distance.to_u64())
+            put(mut pen, mut out, letter.bits[a] | (av << letter.len[a]), letter.len[a] + an)
+            put(mut pen, mut out, place.bits[b] | (bv << place.len[b]), place.len[b] + bn)
+            i += r.len.to_u64()
+        }
+    }
+    put(mut pen, mut out, letter.bits[256], letter.len[256])
+    // An empty block of plain bytes: three bits, the rest of the byte, and that there are none.
+    put(mut pen, mut out, 0, 3)
+    put(mut pen, mut out, 0, (8 - pen.used) & 7)
+    put(mut pen, mut out, 0xffff_0000, 32)
+    packed.truncate(pen.at)
+    packed
+}
