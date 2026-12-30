@@ -1,0 +1,171 @@
+/// Every question here ends in one number for each pixel: how much it changed, how much it flickers, how far it stands out.
+/// A `Field` holds these, and says how many are high, how high, and where. So each verb only has to fill one.
+namespace squint
+
+/// `at` has `w * h` numbers, row by row.
+pub struct Field {
+    w: u32
+    h: u32
+    at: Vec<u8>
+}
+
+/// A rectangle of pixels.
+@derive(Copy, Eq, Show)
+pub struct Rect { x: u32, y: u32, w: u32, h: u32 }
+
+/// A part of the picture where many numbers are over the limit. `n` counts them, `sum` adds them up, and around `hot_x`, `hot_y` they are highest.
+@derive(Copy, Eq, Show)
+pub struct Place { at: Rect, n: u64, sum: u64, hot_x: u32, hot_y: u32 }
+
+/// What `Field.look` found. `counts[v]` is how many pixels have the number `v`. The places are sorted, the one with the largest sum first.
+pub struct Found {
+    counts: [u64; 256]
+    places: Vec<Place>
+}
+
+/// Pixels on a side of the squares in which places are searched. Pixels closer than this are one place, so that noise does not make ten thousand of them.
+const TILE: u32 = 16
+
+@derive(Copy)
+priv struct Tile { n: u32 = 0, sum: u32 = 0, x0: u32 = 0xffff_ffff, y0: u32 = 0xffff_ffff, x1: u32 = 0, y1: u32 = 0 }
+
+priv struct Part { counts: [u64; 256], tiles: Vec<Tile> }
+
+pub fn Found.over(f: Found, limit: u32) -> u64 {
+    let n: u64 = 0
+    for v in (limit + 1)..256u32 { n += f.counts[v] }
+    n
+}
+
+pub fn Found.total(f: Found) -> u64 {
+    let n: u64 = 0
+    for v in 0..256u64 { n += f.counts[v] }
+    n
+}
+
+pub fn Found.most(f: Found) -> u32 {
+    let v: u32 = 255
+    while v > 0 && f.counts[v] == 0 { v -= 1 }
+    v
+}
+
+pub fn Found.mean(f: Found) -> f64 {
+    let sum: u64 = 0
+    for v in 0..256u64 { sum += v * f.counts[v] }
+    sum.to_f64() / std.num.max<u64>(f.total(), 1).to_f64()
+}
+
+/// Rows of a picture for one worker each, always whole rows of tiles.
+pub fn bands(h: u32) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    let y: u32 = 0
+    while y < h {
+        let high = std.num.min<u32>(TILE * 4, h - y)
+        out.push(Rect { x: 0, y, w: 0, h: high })
+        y += high
+    }
+    out
+}
+
+priv fn tiles_in(n: u64) -> u64 { (n + TILE.to_u64() - 1) / TILE.to_u64() }
+
+pub fn Field.look(f: Field, limit: u8) -> Found needs { std.tasks.Tasks } {
+    let rows = bands(f.h)
+    let w = f.w
+    let numbers: [u8] = f.at
+    let parts = std.tasks.par_map(rows) { r => count(numbers[r.y.to_u64() * w.to_u64()..(r.y + r.h).to_u64() * w.to_u64()], w, r.y, limit) }
+    let counts = [0u64; 256]
+    let tiles: Vec<Tile> = []
+    for p in parts {
+        for v in 0..256u64 { counts[v] = counts[v] + p.counts[v] }
+        for t in p.tiles { tiles.push(t) }
+    }
+    Found { counts, places: join(tiles, tiles_in(w.to_u64())) }
+}
+
+priv fn count(rows: [u8], w: u32, top: u32, limit: u8) -> Part {
+    let across = tiles_in(w.to_u64())
+    let wide = w.to_u64()
+    let high = rows.len() / wide
+    let tiles: Vec<Tile> = [Tile {} for _ in 0..across * tiles_in(high)]
+    let counts = [0u64; 256]
+    for y in 0..high {
+        let row = rows[y * wide..(y + 1) * wide]
+        let first = y / TILE.to_u64() * across
+        let x: u64 = 0
+        while x < wide {
+            if x + 32 <= wide && (std.simd.u8x32.load(row, x) == 0u8).all() {
+                counts[0] = counts[0] + 32
+                x += 32
+                continue
+            }
+            let end = std.num.min<u64>(x + 32, wide)
+            while x < end {
+                let v = row[x]
+                counts[v] = counts[v] + 1
+                if v > limit {
+                    let k = first + x / TILE.to_u64()
+                    let t = tiles[k]
+                    let (px, py) = (x.to_u32(), top + y.to_u32())
+                    t.n += 1
+                    t.sum += v.to_u32()
+                    if px < t.x0 { t.x0 = px }
+                    if py < t.y0 { t.y0 = py }
+                    if px > t.x1 { t.x1 = px }
+                    if py > t.y1 { t.y1 = py }
+                    tiles[k] = t
+                }
+                x += 1
+            }
+        }
+    }
+    Part { counts, tiles }
+}
+
+/// Neighbouring tiles become one place, also over a corner. If something is over the limit in at least half of all tiles, as with noise, only those with twice as
+/// much as the average count: otherwise the whole picture would be one place and say nothing. If not, every tile counts, so that places have their exact edges.
+priv fn join(tiles: Vec<Tile>, across: u64) -> Vec<Place> {
+    let places: Vec<Place> = []
+    if tiles.is_empty() { return places }
+    let (all, some): (u64, u64) = (0, 0)
+    for t in tiles {
+        all += t.n.to_u64()
+        if t.n > 0 { some += 1 }
+    }
+    let half = (TILE * TILE / 2).to_u64()
+    let least: u32 = if some * 2 < tiles.len() { 1 } else { std.num.max<u64>(1, std.num.min<u64>(2 * all / tiles.len(), half)).to_u32() }
+    let down = tiles.len() / across
+    let seen: Vec<bool> = [t.n < least for t in tiles]
+    let open: Vec<u64> = []
+    for start in 0..tiles.len() {
+        if seen[start] { continue }
+        seen[start] = true
+        open.push(start)
+        let one = Tile {}
+        let (n, sum): (u64, u64) = (0, 0)
+        let hot = Tile {}
+        while (try open.pop()).ok() is .Some(k) {
+            let t = tiles[k]
+            n += t.n.to_u64()
+            sum += t.sum.to_u64()
+            if t.sum > hot.sum { hot = t }
+            one.x0 = std.num.min<u32>(one.x0, t.x0)
+            one.y0 = std.num.min<u32>(one.y0, t.y0)
+            one.x1 = std.num.max<u32>(one.x1, t.x1)
+            one.y1 = std.num.max<u32>(one.y1, t.y1)
+            let (cx, cy) = (k % across, k / across)
+            for ny in cy.saturating_sub(1)..std.num.min<u64>(cy + 2, down) {
+                for nx in cx.saturating_sub(1)..std.num.min<u64>(cx + 2, across) {
+                    let next = ny * across + nx
+                    if !seen[next] {
+                        seen[next] = true
+                        open.push(next)
+                    }
+                }
+            }
+        }
+        places.push(Place { at: Rect { x: one.x0, y: one.y0, w: one.x1 - one.x0 + 1, h: one.y1 - one.y0 + 1 }, n, sum, hot_x: (hot.x0 + hot.x1) / 2, hot_y: (hot.y0 + hot.y1) / 2 })
+    }
+    places.sort_by { a, b => std.Ord.cmp(b.sum, a.sum) }
+    places
+}

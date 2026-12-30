@@ -1,0 +1,138 @@
+namespace squint
+
+/// A picture whose pixels are `f(x, y)`, gray.
+priv fn gray(w: u32, h: u32, f: (u32, u32) -> u8) -> image.Image {
+    let pixels: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let v = f(x, y)
+            pixels.push(v)
+            pixels.push(v)
+            pixels.push(v)
+            pixels.push(255)
+        }
+    }
+    image.Image { w, h, pixels }
+}
+
+priv fn inside(x: u32, y: u32, r: Rect) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+test "two patches that changed are two places, with their exact edges, the stronger one first" {
+    provide { std.tasks.PoolTasks } {
+        let (one, two) = (Rect { x: 3, y: 5, w: 20, h: 9 }, Rect { x: 200, y: 90, w: 41, h: 30 })
+        let f = differences(gray(257, 131) { _, _ => 100 }, gray(257, 131) { x, y => if inside(x, y, one) { 110 } else if inside(x, y, two) { 60 } else { 100 } })
+        let found = f.look(8)
+        assert found.places.len() == 2
+        assert found.places[0].at == two
+        assert found.places[1].at == one
+        assert found.places[0].n == 41 * 30
+        assert found.over(8) == 41 * 30 + 20 * 9
+        assert found.most() == 40
+        assert found.total() == 257 * 131
+    }
+}
+
+test "noise over the whole picture does not hide the place that is worse" {
+    provide { std.tasks.PoolTasks } {
+        let bad = Rect { x: 64, y: 64, w: 32, h: 32 }
+        let f = differences(gray(320, 320) { _, _ => 100 }, gray(320, 320) { x, y => if inside(x, y, bad) { 150 } else if (x * 7 + y * 13) % 11 == 0 { 112 } else { 100 } })
+        let found = f.look(8)
+        assert found.places.len() == 1
+        assert found.places[0].at == bad
+    }
+}
+
+test "what flips counts, what gets brighter all the time or moves on once does not" {
+    provide { std.tasks.PoolTasks } {
+        let frames: Vec<Field> = []
+        for t in 0..6u32 {
+            frames.push(brightness(gray(100, 40) { x, _ =>
+                if x < 10 { if t % 2 == 0 { 50 } else { 80 } } else if x < 20 { (t * 20).to_u8() } else if x < 30 { if t < 3 { 20 } else { 200 } } else { 90 }
+            }))
+        }
+        let m = motion(frames, 8)
+        for y in 0..40u64 {
+            for x in 0..100u64 { assert m.field.at[y * 100 + x] == (if x < 10 { 30 } else { 0 }) }
+        }
+        assert m.over[1] == 400 && m.over[4] == 400
+        assert m.over[0] == 0 && m.over[5] == 0
+    }
+}
+
+test "a dot is a spot, an edge and a line are none" {
+    provide { std.tasks.PoolTasks } {
+        let f = brightness(gray(90, 50) { x, y => if x == 40 && y == 20 { 250 } else if x == 60 && y == 30 { 0 } else if x == 75 { 250 } else if y > 40 { 200 } else { 100 } })
+        let found = spots(f, stand_out(f), 48)
+        assert found.len() == 2
+        assert found[0] == Spot { x: 40, y: 20, n: 1, by: 150, bright: true }
+        assert found[1] == Spot { x: 60, y: 30, n: 1, by: 100, bright: false }
+    }
+}
+
+test "regions are pixels, or parts of the picture as soon as there is a point" {
+    assert Region.read("10,20,30,40")?.of(1920, 1080)? == Rect { x: 10, y: 20, w: 30, h: 40 }
+    assert Region.read("0.5,0.5,0.5,0.25")?.of(1920, 1080)? == Rect { x: 960, y: 540, w: 960, h: 270 }
+    assert Region.read("1900,1000,500,500")?.of(1920, 1080)? == Rect { x: 1900, y: 1000, w: 20, h: 80 }
+    assert (try Region.read("1920,0,10,10")?.of(1920, 1080)).is_err()
+    assert (try Region.read("1,2,3")).is_err()
+    assert (try Region.read("a,2,3,4")).is_err()
+}
+
+test "a closeup lies inside the picture and holds the middle of its place" {
+    for w in [7u32, 100, 1921] {
+        for h in [5u32, 1080] {
+            for x in [0u32, w / 2, w - 1] {
+                for size in [1u32, 40, 700] {
+                    let at = Rect { x, y: h - 1, w: std.num.min<u32>(size, w - x), h: 1 }
+                    let (r, zoom) = closeup(Place { at, n: 1, sum: 1, hot_x: x, hot_y: h - 1 }, w, h, 592, 333)
+                    assert r.x + r.w <= w && r.y + r.h <= h
+                    assert r.w > 0 && r.h > 0 && r.w * zoom <= 592 && r.h * zoom <= 333
+                    assert zoom >= 1
+                    let mx = if zoom == 1 && at.w * 5 > 592 * 4 { x } else { at.x + at.w / 2 }
+                    assert mx >= r.x && mx < r.x + r.w
+                }
+            }
+        }
+    }
+}
+
+test "a picture of the difference shows a single pixel however much it is made smaller" {
+    let at = Vec.zeroed_u8(1000 * 600)
+    at[417 * 1000 + 733] = 90
+    let p = heat(Field { w: 1000, h: 600, at }, Rect { x: 0, y: 0, w: 1000, h: 600 }, 100, 60)?
+    let lit: u64 = 0
+    for k in 0..6000u64 { if p.pixels[k * 4] > 0 { lit += 1 } }
+    assert lit == 1
+    assert p.pixels[(41 * 100 + 73) * 4] > 200
+}
+
+test "names are as short as they can be and still differ" {
+    assert short(["out/a.png", "out/b.png"]) == ["a.png", "b.png"]
+    assert short(["old/yard.png", "new/yard.png"]) == ["old/yard.png", "new/yard.png"]
+}
+
+test "a sheet and a diff go through files, and --allow decides how it ends" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        save(gray(64, 48) { _, _ => 100 }, "a/1.png")?
+        save(gray(64, 48) { x, y => if x < 8 && y < 6 { 200 } else { 100 } }, "b/1.png")?
+        assert run(["diff", "a/1.png", "b/1.png", "-o", "c/d.png"])? == 0
+        assert run(["diff", "a/1.png", "b/1.png", "--allow", "1"])? == 1
+        assert run(["diff", "a/1.png", "b/1.png", "--allow", "2"])? == 0
+        assert run(["diff", "a/1.png", "b/1.png", "--at", "20,20,9,9", "--allow", "0"])? == 0
+        assert run(["sheet", "a/1.png", "b/1.png", "--at", "0,0,8,6", "--zoom", "3", "-o", "s.png"])? == 0
+        let s = open(["s.png"])?
+        assert s[0].w == 6 + (24 + 6) * 2
+        assert s[0].pixels[(LINE.to_u64() * s[0].w.to_u64() + 36) * 4] == 200
+        assert (try run(["diff", "a/1.png"])).is_err()
+        assert (try run(["sheet", "a/1.png"])).is_err()
+    }
+}
+
+test "numbers are said also when the picture cannot be written" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        save(gray(64, 48) { _, _ => 100 }, "1.png")?
+        save(gray(64, 48) { x, _ => if x < 8 { 200 } else { 100 } }, "2.png")?
+        assert (try run(["diff", "1.png", "2.png", "-o", "1.png/no.png"])).is_err()
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("over 8: 384")
+    }
+}

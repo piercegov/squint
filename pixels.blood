@@ -1,0 +1,81 @@
+/// Fills fields and planes from pictures, 8 or 32 pixels at a time and on all processors.
+namespace squint
+
+/// The bytes of RGBA pixels that hold color. Alpha never counts: a screenshot has none worth looking at.
+const COLOR: [u8; 32] = [255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0]
+
+/// How much each pixel differs: the channel that differs most, 0 to 255. Both have to be of one size.
+pub fn differences(a: image.Image, b: image.Image) -> Field needs { std.tasks.Tasks } requires a.w == b.w && a.h == b.h {
+    let at = Vec.zeroed_u8(a.w.to_u64() * a.h.to_u64())
+    let row = (a.w * TILE).to_u64()
+    let (pa, pb): ([u8], [u8]) = (a.pixels, b.pixels)
+    std.tasks.par_for_chunks_mut(mut at, row) { k, mut out =>
+        let from = k * row * 4
+        differ(pa[from..from + out.len() * 4], pb[from..from + out.len() * 4], mut out)
+    }
+    Field { w: a.w, h: a.h, at }
+}
+
+priv fn differ(a: [u8], b: [u8], mut out: [u8]) {
+    let color = std.simd.u8x32.from_array(COLOR)
+    let n = out.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let va = std.simd.u8x32.load(a, i * 4)
+        let vb = std.simd.u8x32.load(b, i * 4)
+        let d = (va.sat_sub(vb) | vb.sat_sub(va)) & color
+        if !(d == 0u8).all() {
+            let lanes = d.to_array()
+            for p in 0..8u64 { out[i + p] = largest(lanes[p * 4], lanes[p * 4 + 1], lanes[p * 4 + 2]) }
+        }
+        i += 8
+    }
+    while i < n {
+        out[i] = largest(apart(a[i * 4], b[i * 4]), apart(a[i * 4 + 1], b[i * 4 + 1]), apart(a[i * 4 + 2], b[i * 4 + 2]))
+        i += 1
+    }
+}
+
+@inline
+priv fn apart(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+@inline
+priv fn largest(a: u8, b: u8, c: u8) -> u8 {
+    let m = if a > b { a } else { b }
+    if m > c { m } else { c }
+}
+
+/// How bright each pixel is, the same number that Pillow's `convert("L")` gives.
+pub fn brightness(p: image.Image) -> Field needs { std.tasks.Tasks } {
+    let at = Vec.zeroed_u8(p.w.to_u64() * p.h.to_u64())
+    let row = (p.w * TILE).to_u64()
+    let pixels: [u8] = p.pixels
+    std.tasks.par_for_chunks_mut(mut at, row) { k, mut out =>
+        let from = k * row * 4
+        brighten(pixels[from..from + out.len() * 4], mut out)
+    }
+    Field { w: p.w, h: p.h, at }
+}
+
+@overflow(wrap)
+priv fn brighten(p: [u8], mut out: [u8]) {
+    let low = std.simd.i32x8.splat(255)
+    let n = out.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.i32x8.load(p, i * 4)
+        let r = v & low
+        let g = (v >> std.simd.i32x8.splat(8)) & low
+        let b = (v >> std.simd.i32x8.splat(16)) & low
+        let sum = r * std.simd.i32x8.splat(19595) + g * std.simd.i32x8.splat(38470) + b * std.simd.i32x8.splat(7471) + std.simd.i32x8.splat(32768)
+        let lanes = (sum >> std.simd.i32x8.splat(16)).to_array()
+        for k in 0..8u64 { out[i + k] = lanes[k].to_u8() }
+        i += 8
+    }
+    while i < n {
+        out[i] = bright(p[i * 4], p[i * 4 + 1], p[i * 4 + 2])
+        i += 1
+    }
+}
+
+pub fn bright(r: u8, g: u8, b: u8) -> u8 { ((r.to_u32() * 19595 + g.to_u32() * 38470 + b.to_u32() * 7471 + 32768) >> 16).to_u8() }

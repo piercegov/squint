@@ -1,0 +1,84 @@
+/// What was asked for on the command line.
+namespace squint
+
+/// Something the person who asked can put right. `why` says what is wrong and what to do.
+pub struct Oops { why: str }
+
+pub struct Ask {
+    verb: str
+    names: Vec<str>
+    out: str = ""
+    over: Option<u8> = .None
+    at: Vec<Region>
+    zoom: u32 = 0
+    cols: u64 = 0
+    width: u32 = 1800
+    allow: Option<f64> = .None
+}
+
+/// `x,y,w,h`. In pixels, or in parts of the picture if there is a point in any of them.
+@derive(Copy)
+pub struct Region { x: f64, y: f64, w: f64, h: f64, parts: bool }
+
+pub fn Ask.read(args: Vec<str>) -> Ask fails { Oops } {
+    let a = Ask { verb: args[0].clone(), names: [], at: [] }
+    let k: u64 = 1
+    while k < args.len() {
+        let word = args[k].clone()
+        k += 1
+        if !word.starts_with("-") || word == "-" {
+            a.names.push(word)
+            continue
+        }
+        if k >= args.len() { fail Oops { why: "`$word` needs something after it" } }
+        let value = args[k].clone()
+        k += 1
+        if word == "-o" || word == "--out" { a.out = value }
+        else if word == "--over" { a.over = .Some(whole(word, value, 254)?.to_u8()) }
+        else if word == "--at" { a.at.push(Region.read(value)?) }
+        else if word == "--zoom" { a.zoom = whole(word, value, 32)?.to_u32() }
+        else if word == "--cols" { a.cols = whole(word, value, 64)? }
+        else if word == "--width" { a.width = std.num.max<u32>(200, whole(word, value, 10000)?.to_u32()) }
+        else if word == "--allow" { a.allow = .Some(number(value) catch { std.Malformed { .. } => fail Oops { why: "`--allow $value`: that is no number of percent" } }) }
+        else { fail Oops { why: "there is no `$word`. There are -o, --over, --at, --zoom, --cols, --width and --allow" } }
+    }
+    a
+}
+
+priv fn whole(word: str, value: str, most: u64) -> u64 fails { Oops } {
+    let n = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => fail Oops { why: "`$word $value`: that is no whole number" } }
+    if n > most { fail Oops { why: "`$word $value`: at most $most" } }
+    n
+}
+
+priv fn number(text: str) -> f64 fails { std.Malformed } { std.num.parse_f64(text.trim())? }
+
+pub fn Region.read(text: str) -> Region fails { Oops } {
+    let parts = text.split(",")
+    if parts.len() != 4 { fail Oops { why: "`--at $text`: a region is x,y,w,h, in pixels (`600,300,400,200`) or in parts of the picture (`0.3,0.2,0.5,0.5`)" } }
+    let n = [0.0f64; 4]
+    for k in 0..4u64 { n[k] = number(parts[k]) catch { std.Malformed { .. } => fail Oops { why: "`--at $text`: `${parts[k]}` is no number" } } }
+    Region { x: n[0], y: n[1], w: n[2], h: n[3], parts: text.contains(".") }
+}
+
+/// The pixels of a region in a picture of that size. What hangs over the edge is cut off.
+pub fn Region.of(r: Region, w: u32, h: u32) -> Rect fails { Oops } {
+    let (sx, sy) = if r.parts { (w.to_f64(), h.to_f64()) } else { (1.0f64, 1.0f64) }
+    let (x0, y0) = (std.f64.round(r.x * sx).to_u32(), std.f64.round(r.y * sy).to_u32())
+    let x1 = std.num.min<u32>(std.f64.round((r.x + r.w) * sx).to_u32(), w)
+    let y1 = std.num.min<u32>(std.f64.round((r.y + r.h) * sy).to_u32(), h)
+    if x0 >= x1 || y0 >= y1 { fail Oops { why: "the region ${r.x},${r.y},${r.w},${r.h} is outside of a picture of ${w}x$h" } }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// How `--at` takes it, so that whoever reads a place can ask for more of it.
+pub fn Rect.text(r: Rect) -> str { "${r.x},${r.y},${r.w},${r.h}" }
+
+/// A point, `x,y`.
+pub fn point(text: str) -> Option<(u32, u32)> {
+    let parts = text.split(",")
+    if parts.len() != 2 { return .None }
+    let x = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let y = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some((x.to_u32(), y.to_u32()))
+}

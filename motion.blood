@@ -1,0 +1,114 @@
+/// What does not hold still over a row of pictures.
+namespace squint
+
+/// `field` is how far each pixel went up and came back, or down and back, at its worst moment. That is what flicker, shimmer and fighting surfaces do.
+/// Whatever only moves on or gets brighter does not count. The lists have one number for each picture: what went to and fro there, and what changed since the one before.
+pub struct Motion {
+    field: Field
+    over: Vec<u64>
+    back: Vec<f64>
+    step: Vec<f64>
+}
+
+priv struct Slice { at: Vec<u8>, over: Vec<u64>, back: Vec<u64>, step: Vec<u64> }
+
+pub fn motion(frames: Vec<Field>, limit: u8) -> Motion needs { std.tasks.Tasks } requires frames.len() >= 3 {
+    let (w, h) = (frames[0].w, frames[0].h)
+    let rows = bands(h)
+    let parts = std.tasks.par_map(rows) { r => slice_of(frames, r.y.to_u64() * w.to_u64(), (r.y + r.h).to_u64() * w.to_u64(), limit) }
+    let n = frames.len()
+    let at = Vec.with_capacity_u8(w.to_u64() * h.to_u64())
+    let over: Vec<u64> = Vec.filled(n, 0u64)
+    let back: Vec<u64> = Vec.filled(n, 0u64)
+    let step: Vec<u64> = Vec.filled(n, 0u64)
+    for p in parts {
+        at.push_bytes(p.at)
+        for k in 0..n {
+            over[k] = over[k] + p.over[k]
+            back[k] = back[k] + p.back[k]
+            step[k] = step[k] + p.step[k]
+        }
+    }
+    let all = w.to_f64() * h.to_f64()
+    Motion { field: Field { w, h, at }, over, back: [b.to_f64() / all for b in back], step: [s.to_f64() / all for s in step] }
+}
+
+/// How far `b` is above both others or below both, 0 if it lies between them.
+@inline
+pub fn there_and_back(a: u8, b: u8, c: u8) -> u8 {
+    let low = if a < c { a } else { c }
+    let high = if a > c { a } else { c }
+    if b > high { b - high } else if b < low { low - b } else { 0 }
+}
+
+priv fn slice_of(frames: Vec<Field>, from: u64, to: u64, limit: u8) -> Slice {
+    let n = frames.len()
+    let len = to - from
+    let at = Vec.zeroed_u8(len)
+    let over: Vec<u64> = Vec.filled(n, 0u64)
+    let back: Vec<u64> = Vec.filled(n, 0u64)
+    let step: Vec<u64> = Vec.filled(n, 0u64)
+    let ones = std.simd.i8x32.splat(1)
+    let limits = std.simd.u8x32.splat(limit)
+    let none = std.simd.i32x8.splat(0)
+    for t in 1..n {
+        let a = frames[t - 1].at.view_of()[from..to]
+        let b = frames[t].at.view_of()[from..to]
+        let last = t + 1 == n
+        let c = if last { b } else { frames[t + 1].at.view_of()[from..to] }
+        let (backs, steps): (u64, u64) = (0, 0)
+        let high: u64 = 0
+        let i: u64 = 0
+        // Sums of 32 bits hold 8 MB of pixels at least, and a band is far smaller.
+        let (back_sum, step_sum) = (none, none)
+        while i + 32 <= len {
+            let va = std.simd.u8x32.load(a, i)
+            let vb = std.simd.u8x32.load(b, i)
+            step_sum = std.simd.u8x32.usdot(step_sum, va.sat_sub(vb) | vb.sat_sub(va), ones)
+            if !last {
+                let vc = std.simd.u8x32.load(c, i)
+                let gone = vb.sat_sub(va.max(vc)) | va.min(vc).sat_sub(vb)
+                back_sum = std.simd.u8x32.usdot(back_sum, gone, ones)
+                high += (gone > limits).bitmask().popcount().to_u64()
+                std.simd.u8x32.load(at, i).max(gone).store(mut at, i)
+            }
+            i += 32
+        }
+        backs += back_sum.reduce_add().to_u64()
+        steps += step_sum.reduce_add().to_u64()
+        while i < len {
+            steps += apart(a[i], b[i]).to_u64()
+            if !last {
+                let gone = there_and_back(a[i], b[i], c[i])
+                backs += gone.to_u64()
+                if gone > limit { high += 1 }
+                if gone > at[i] { at[i] = gone }
+            }
+            i += 1
+        }
+        over[t] = high
+        back[t] = backs
+        step[t] = steps
+    }
+    Slice { at, over, back, step }
+}
+
+/// The picture in which most of `r` went to and fro.
+pub fn worst_moment(frames: Vec<Field>, r: Rect) -> u64 {
+    let (best, most): (u64, u64) = (1, 0)
+    for t in 1..frames.len() - 1 {
+        let sum: u64 = 0
+        for y in r.y..r.y + r.h {
+            let row = y.to_u64() * frames[t].w.to_u64()
+            for x in r.x..r.x + r.w {
+                let k = row + x.to_u64()
+                sum += there_and_back(frames[t - 1].at[k], frames[t].at[k], frames[t + 1].at[k]).to_u64()
+            }
+        }
+        if sum > most {
+            most = sum
+            best = t
+        }
+    }
+    best
+}

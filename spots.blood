@@ -1,0 +1,101 @@
+/// Small spots that stand out from everything around them: fireflies, shadow acne, holes between triangles, stuck pixels.
+namespace squint
+
+/// The circle of 16 pixels at a distance of 3. A spot is brighter than all of them, or darker. An edge, a blade of grass or a wire crosses the circle, so these are none.
+const CIRCLE: [(i64, i64); 16] = [(0, -3), (1, -3), (2, -2), (3, -1), (3, 0), (3, 1), (2, 2), (1, 3), (0, 3), (-1, 3), (-2, 2), (-3, 1), (-3, 0), (-3, -1), (-2, -2), (-1, -3)]
+
+/// One spot. `by` is how far its strongest pixel, at `x`, `y`, is above the brightest pixel around it, or below the darkest one.
+@derive(Copy, Eq, Show)
+pub struct Spot { x: u32, y: u32, n: u32, by: u8, bright: bool }
+
+/// How far each pixel is above or below all of the circle around it. The outermost three pixels have no whole circle and stay 0.
+pub fn stand_out(f: Field) -> Field needs { std.tasks.Tasks } {
+    let at = Vec.zeroed_u8(f.at.len())
+    let w = f.w.to_u64()
+    let h = f.h.to_u64()
+    let from: [u8] = f.at
+    if w >= 7 && h >= 7 {
+        std.tasks.par_for_chunks_mut(mut at, w * TILE.to_u64()) { k, mut out =>
+            let top = k * TILE.to_u64()
+            for y in 0..out.len() / w {
+                if top + y >= 3 && top + y + 3 < h { stand_out_row(from, w, top + y, mut out[y * w..(y + 1) * w]) }
+            }
+        }
+    }
+    Field { w: f.w, h: f.h, at }
+}
+
+@overflow(wrap)
+priv fn stand_out_row(from: [u8], w: u64, y: u64, mut out: [u8]) {
+    let steps: [u64; 16] = [0; 16]
+    for k in 0..16u64 {
+        let (dx, dy) = CIRCLE[k]
+        steps[k] = (dy * w.to_i64() + dx).to_u64()
+    }
+    let x: u64 = 3
+    while x + 32 + 3 <= w {
+        let i = y * w + x
+        let here = std.simd.u8x32.load(from, i)
+        let high = std.simd.u8x32.load(from, i + steps[0])
+        let low = high
+        for k in 1..16u64 {
+            let v = std.simd.u8x32.load(from, i + steps[k])
+            high = high.max(v)
+            low = low.min(v)
+        }
+        (here.sat_sub(high) | low.sat_sub(here)).store(mut out, x)
+        x += 32
+    }
+    while x + 3 < w {
+        let i = y * w + x
+        let (high, low): (u8, u8) = (0, 255)
+        for k in 0..16u64 {
+            let v = from[i + steps[k]]
+            if v > high { high = v }
+            if v < low { low = v }
+        }
+        let v = from[i]
+        out[x] = if v > high { v - high } else if v < low { low - v } else { 0 }
+        x += 1
+    }
+}
+
+/// Pixels over the limit that touch are one spot. The strongest spot comes first.
+pub fn spots(f: Field, out: Field, limit: u8) -> Vec<Spot> {
+    let w = f.w.to_u64()
+    let spots: Vec<Spot> = []
+    let left = out.at.clone()
+    let open: Vec<u64> = []
+    let start: u64 = 0
+    while start < left.len() {
+        if start + 32 <= left.len() && !(std.simd.u8x32.load(left, start) > std.simd.u8x32.splat(limit)).any() {
+            start += 32
+            continue
+        }
+        if left[start] <= limit {
+            start += 1
+            continue
+        }
+        let (n, best, by): (u32, u64, u8) = (0, start, left[start])
+        left[start] = 0
+        open.push(start)
+        while (try open.pop()).ok() is .Some(k) {
+            n += 1
+            // Nothing over the limit is in the outermost three pixels, so each has all its neighbours.
+            for near in [k - w - 1, k - w, k - w + 1, k - 1, k + 1, k + w - 1, k + w, k + w + 1] {
+                let v = left[near]
+                if v > limit {
+                    if v > by {
+                        by = v
+                        best = near
+                    }
+                    left[near] = 0
+                    open.push(near)
+                }
+            }
+        }
+        spots.push(Spot { x: (best % w).to_u32(), y: (best / w).to_u32(), n, by, bright: f.at[best] > f.at[best - 3] })
+    }
+    spots.sort_by { a, b => std.Ord.cmp(b.by, a.by) }
+    spots
+}

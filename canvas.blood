@@ -1,0 +1,187 @@
+/// Puts pictures together: cut out, make larger or smaller, paste, frame.
+namespace squint
+
+/// Colors are 0xRRGGBB.
+pub const DARK: u32 = 0x18181b
+pub const LIGHT: u32 = 0xe4e4e7
+pub const MARK: u32 = 0x22d3ee
+
+/// No picture that agents look at is as large, and a mistake in `--zoom` should not eat all memory.
+const LARGEST: u64 = 100_000_000
+
+pub fn canvas(w: u32, h: u32) -> image.Image fails { Oops } {
+    if w == 0 || h == 0 || w.to_u64() * h.to_u64() > LARGEST { fail Oops { why: "a picture of ${w}x$h is too large to write. Use a smaller --zoom or --width" } }
+    let p = image.Image { w, h, pixels: Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4) }
+    fill(mut p, Rect { x: 0, y: 0, w, h }, DARK)
+    p
+}
+
+pub fn fill(mut on: image.Image, r: Rect, color: u32) {
+    let (red, green, blue) = ((color >> 16).to_u8(), (color >> 8).to_u8(), color.to_u8())
+    for y in r.y..std.num.min<u32>(r.y + r.h, on.h) {
+        for x in r.x..std.num.min<u32>(r.x + r.w, on.w) {
+            let at = (y.to_u64() * on.w.to_u64() + x.to_u64()) * 4
+            on.pixels[at] = red
+            on.pixels[at + 1] = green
+            on.pixels[at + 2] = blue
+            on.pixels[at + 3] = 255
+        }
+    }
+}
+
+/// A frame just outside of `r`, so that it covers nothing of what it shows.
+pub fn frame(mut on: image.Image, r: Rect, color: u32) {
+    let (x, y) = (r.x.saturating_sub(2), r.y.saturating_sub(2))
+    let (w, h) = (r.x + r.w + 2 - x, r.y + r.h + 2 - y)
+    fill(mut on, Rect { x, y, w, h: 2 }, color)
+    fill(mut on, Rect { x, y: y + h - 2, w, h: 2 }, color)
+    fill(mut on, Rect { x, y, w: 2, h }, color)
+    fill(mut on, Rect { x: x + w - 2, y, w: 2, h }, color)
+}
+
+pub fn paste(mut on: image.Image, what: image.Image, x: u32, y: u32) {
+    if x >= on.w { return }
+    let wide = std.num.min<u32>(what.w, on.w - x).to_u64() * 4
+    for row in 0..what.h {
+        if y + row >= on.h { return }
+        let to = ((y + row).to_u64() * on.w.to_u64() + x.to_u64()) * 4
+        let from = row.to_u64() * what.w.to_u64() * 4
+        on.pixels.copy_from_slice(to, what.pixels, from, wide)
+    }
+}
+
+pub fn cut(p: image.Image, r: Rect) -> image.Image {
+    let pixels = Vec.with_capacity_u8(r.w.to_u64() * r.h.to_u64() * 4)
+    for y in r.y..r.y + r.h {
+        let from = (y.to_u64() * p.w.to_u64() + r.x.to_u64()) * 4
+        pixels.push_bytes(p.pixels.view_of()[from..from + r.w.to_u64() * 4])
+    }
+    image.Image { w: r.w, h: r.h, pixels }
+}
+
+/// Larger ones keep hard pixels, as one wants to see these. Smaller ones are averaged.
+pub fn scaled(p: image.Image, w: u32, h: u32) -> image.Image fails { Oops } {
+    let filter: image.Filter = if w >= p.w && h >= p.h { .Nearest } else { .Lanczos }
+    try { image.resample(p, w, h, filter)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Oops { why: "cannot scale ${p.w}x${p.h} to ${w}x$h" } }
+}
+
+/// The numbers of `f` in `r` as a picture of `w` by `h`. If several of them share a pixel the largest one shows, so that a single wrong pixel in 4K can still be seen.
+pub fn heat(f: Field, r: Rect, w: u32, h: u32) -> image.Image fails { Oops } {
+    let out = canvas(w, h)?
+    let ends = [r.x + (((x + 1).to_u64() * r.w.to_u64() + w.to_u64() - 1) / w.to_u64()).to_u32() for x in 0..w]
+    let starts = [r.x + (x.to_u64() * r.w.to_u64() / w.to_u64()).to_u32() for x in 0..w]
+    let row: Vec<u8> = Vec.zeroed_u8(f.w.to_u64())
+    for y in 0..h {
+        let y0 = r.y + (y.to_u64() * r.h.to_u64() / h.to_u64()).to_u32()
+        let y1 = r.y + (((y + 1).to_u64() * r.h.to_u64() + h.to_u64() - 1) / h.to_u64()).to_u32()
+        largest_of_rows(f, y0, y1, mut row)
+        for x in 0..w.to_u64() {
+            let v: u8 = 0
+            for k in starts[x]..ends[x] { if row[k] > v { v = row[k] } }
+            let at = (y.to_u64() * w.to_u64() + x) * 4
+            let color = glow(v)
+            out.pixels[at] = (color >> 16).to_u8()
+            out.pixels[at + 1] = (color >> 8).to_u8()
+            out.pixels[at + 2] = color.to_u8()
+        }
+    }
+    out
+}
+
+priv fn largest_of_rows(f: Field, y0: u32, y1: u32, mut row: [u8]) {
+    let w = f.w.to_u64()
+    let _ = std.slice.copy_bytes(mut row, f.at.view_of()[y0.to_u64() * w..(y0.to_u64() + 1) * w])
+    for y in (y0 + 1)..y1 {
+        let other = f.at.view_of()[y.to_u64() * w..(y.to_u64() + 1) * w]
+        let i: u64 = 0
+        while i + 32 <= w {
+            std.simd.u8x32.load(row, i).max(std.simd.u8x32.load(other, i)).store(mut row, i)
+            i += 32
+        }
+        while i < w {
+            if other[i] > row[i] { row[i] = other[i] }
+            i += 1
+        }
+    }
+}
+
+/// Always the same color for the same number, so that two pictures of differences can be compared: 0 black, up to 8 blue, 24 red, 64 yellow, more white.
+pub fn glow(v: u8) -> u32 {
+    let at: [u32; 5] = [0, 8, 24, 64, 255]
+    let colors: [u32; 5] = [0x000000, 0x2040c0, 0xe02020, 0xffd020, 0xffffff]
+    let n = v.to_u32()
+    // A difference of 1 has to be told from none.
+    if n == 1 { return 0x101850 }
+    for k in 1..5u64 {
+        if n <= at[k] {
+            let (from, to) = (at[k - 1], at[k])
+            return blend(colors[k - 1], colors[k], n - from, to - from)
+        }
+    }
+    0xffffff
+}
+
+priv fn blend(a: u32, b: u32, part: u32, whole: u32) -> u32 {
+    let out: u32 = 0
+    for shift in [0u32, 8, 16] {
+        let (from, to) = ((a >> shift) & 255, (b >> shift) & 255)
+        out = out | (((from * (whole - part) + to * part) / whole) << shift)
+    }
+    out
+}
+
+/// One picture of a sheet and what is written over it.
+pub struct Cell { picture: image.Image, label: str }
+
+const GAP: u32 = 6
+
+/// Cells in rows of `cols`, each with its label above it, where it covers nothing.
+pub fn sheet(cells: Vec<Cell>, cols: u64) -> image.Image fails { Oops } {
+    let wide: Vec<u32> = Vec.filled(cols, 0u32)
+    let high: Vec<u32> = Vec.filled((cells.len() + cols - 1) / cols, 0u32)
+    for k in 0..cells.len() {
+        wide[k % cols] = std.num.max<u32>(wide[k % cols], cells[k].picture.w)
+        high[k / cols] = std.num.max<u32>(high[k / cols], cells[k].picture.h)
+    }
+    let w: u32 = GAP
+    for x in wide { w += x + GAP }
+    let h: u32 = 0
+    for y in high { h += y + LINE + GAP }
+    let out = canvas(w, h)?
+    let y: u32 = 0
+    for row in 0..high.len() {
+        let x: u32 = GAP
+        for col in 0..cols {
+            let k = row * cols + col
+            if k < cells.len() {
+                write(mut out, fitting(cells[k].label, wide[col]), x, y + 5, LIGHT)
+                paste(mut out, cells[k].picture, x, y + LINE)
+            }
+            x += wide[col] + GAP
+        }
+        y += high[row] + LINE + GAP
+    }
+    out
+}
+
+/// The largest size for `w` by `h` in a cell: a whole number of times larger, so that every pixel stays a square, or smaller by whatever it takes.
+pub fn fit(w: u32, h: u32, wide: u32, high: u32) -> (u32, u32) {
+    let k = std.num.min<u32>(wide / w, high / h)
+    if k >= 1 { return (w * k, h * k) }
+    if w.to_u64() * high.to_u64() > h.to_u64() * wide.to_u64() {
+        (wide, std.num.max<u32>(1, (h.to_u64() * wide.to_u64() / w.to_u64()).to_u32()))
+    } else {
+        (std.num.max<u32>(1, (w.to_u64() * high.to_u64() / h.to_u64()).to_u32()), high)
+    }
+}
+
+/// What to cut out to see a place, and how much larger to show it. Never smaller than it is: of a place too large for the cell it is the worst part.
+pub fn closeup(p: Place, w: u32, h: u32, wide: u32, high: u32) -> (Rect, u32) {
+    let fits = std.num.min<u32>(wide * 4 / (p.at.w * 5), high * 4 / (p.at.h * 5))
+    let zoom = std.num.max<u32>(1, std.num.min<u32>(6, fits))
+    let (cw, ch) = (std.num.min<u32>(wide / zoom, w), std.num.min<u32>(high / zoom, h))
+    let (mx, my) = if fits >= 1 { (p.at.x + p.at.w / 2, p.at.y + p.at.h / 2) } else { (p.hot_x, p.hot_y) }
+    let x = std.num.min<u32>(mx.saturating_sub(cw / 2), w - cw)
+    let y = std.num.min<u32>(my.saturating_sub(ch / 2), h - ch)
+    (Rect { x, y, w: cw, h: ch }, zoom)
+}

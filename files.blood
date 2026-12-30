@@ -1,0 +1,66 @@
+/// Reads and writes picture files.
+namespace squint
+
+/// PNG, JPEG, WebP, GIF, BMP, QOI and PPM. All at once, each on a processor of its own.
+pub fn open(names: [str]) -> Vec<image.Image> needs { std.sys.Fs, std.tasks.Tasks } fails { Oops } {
+    let files: Vec<Vec<u8>> = []
+    for name in names {
+        files.push(std.sys.Fs.read(name) catch { std.sys.IoError { .. } => fail Oops { why: "cannot read `$name`" } })
+    }
+    let read = std.tasks.par_map_dynamic(files, 1) { bytes => decode(bytes) }
+    let out: Vec<image.Image> = []
+    let k: u64 = 0
+    for p in move read {
+        match move p {
+            .Some(p) => out.push(p),
+            .None => fail Oops { why: "`${names[k]}` is no picture that can be read here (PNG, JPEG, WebP, GIF, BMP, QOI, PPM)" },
+        }
+        k += 1
+    }
+    out
+}
+
+priv fn decode(bytes: Vec<u8>) -> Option<image.Image> {
+    let p = image.decode(bytes, image.Caps { max_pixels: 200_000_000 }) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    make_opaque(mut p.pixels)
+    .Some(p)
+}
+
+/// Games leave all sorts of things in alpha. It would hide pixels and tint them when they are scaled, and whoever looks for a fault wants to see all of them.
+pub fn make_opaque(mut pixels: [u8]) {
+    let k: u64 = 3
+    while k < pixels.len() {
+        pixels[k] = 255
+        k += 4
+    }
+}
+
+/// Writes a PNG, or a JPEG if it is called so. Folders that are missing are made.
+pub fn save(p: image.Image, name: str) needs { std.sys.Fs } fails { Oops } {
+    let jpeg = name.ends_with(".jpg") || name.ends_with(".jpeg")
+    let bytes = try { if jpeg { image.jpeg_encode(p, 92)? } else { image.png_encode(p)? } } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Oops { why: "cannot write a picture of ${p.w}x${p.h}" }
+    }
+    try {
+        let folder = std.path.parent(name) catch { NotFound { .. } => "" }
+        if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write_atomic(name, bytes)?
+    } catch { std.sys.IoError { .. } => fail Oops { why: "cannot write `$name`" } }
+}
+
+/// Names as short as they can be and still differ: without folders, or with the last one if the files are called the same.
+pub fn short(names: [str]) -> Vec<str> {
+    let last: Vec<str> = [tail(n, 1) for n in names]
+    for a in 0..last.len() {
+        for b in (a + 1)..last.len() {
+            if last[a] == last[b] && names[a] != names[b] { return [tail(n, 2) for n in names] }
+        }
+    }
+    last
+}
+
+priv fn tail(name: str, parts: u64) -> str {
+    let all = name.split("/")
+    let from = all.len().saturating_sub(parts)
+    std.text.join(all.slice(from, all.len()), "/")
+}
