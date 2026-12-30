@@ -137,3 +137,7 @@ uv run --no-project --with numpy --with scipy --with pillow python tests/referen
 ```
 
 The last one asks squint and numpy, scipy and Pillow the same about random pictures, from 1x1 upward, and stops at the first answer that differs.
+
+## License
+
+[MIT](LICENSE)
